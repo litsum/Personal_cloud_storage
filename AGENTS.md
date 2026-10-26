@@ -86,7 +86,7 @@ dotnet build TransferAssistant.Browser/TransferAssistant.Browser.csproj
 | `TransferAssistant.Server/` | Minimal API、房间持久化、文件中继、v2 分块上传（`UploadManager`），以及内置的备用网页 UI `wwwroot/`。 |
 | `TransferAssistant.IntegrationTests/` | 控制台集成测试和远程冒烟入口。 |
 | `TransferAssistant.UnitTests/` | xUnit v3 控制台单元测试；引用 Core 和共享 UI 项目，覆盖纯逻辑与 `MainViewModel` 状态机。 |
-| `docs/` | 面向新工程师的架构与安全说明；`ARCHITECTURE.md` 描述组件、协议和数据流，`SECURITY.md` 描述信任边界、威胁和限制，`HIGHLIGHTS.md` 汇总项目亮点、取舍和验证结果。 |
+| `docs/` | 面向新工程师的架构与安全说明；`ARCHITECTURE.md` 描述组件、协议和数据流，`SECURITY.md` 描述信任边界、威胁和限制，`HIGHLIGHTS.md` 汇总项目亮点、取舍和验证结果，`GAPS.md` 记录生产化缺口、改进优先级和发布前检查。 |
 | `tools/CertificateTool/` | 生成自签名服务器证书并输出 SHA-256 指纹。 |
 | `deploy/` | 已忽略的发布产物和部署脚本；不是源码事实来源。 |
 

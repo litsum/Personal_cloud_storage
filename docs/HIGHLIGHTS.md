@@ -260,6 +260,7 @@
 ## 12. 文档导航
 
 - [ARCHITECTURE.md](ARCHITECTURE.md)：组件、协议、数据流、配置和测试说明。
+- [GAPS.md](GAPS.md)：未完成能力、生产化缺口、发布前检查和优先级。
 - [SECURITY.md](SECURITY.md)：信任模型、攻击面、限制和威胁缓解。
 - [AGENTS.md](../AGENTS.md)：仓库约定、命令和必须保持的不变量。
 - [README.md](../README.md)：面向用户的功能和运行说明。

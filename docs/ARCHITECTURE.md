@@ -328,6 +328,7 @@ dotnet run --project TransferAssistant.IntegrationTests -- remote https://118.25
 ## 13. 相关文档
 
 - 项目亮点汇总：[HIGHLIGHTS.md](HIGHLIGHTS.md)
+- 不足与改进路线：[GAPS.md](GAPS.md)
 - 安全边界与威胁分析：[SECURITY.md](SECURITY.md)
 - 仓库约定：[AGENTS.md](../AGENTS.md)
 - 用户说明：[README.md](../README.md)
