@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore
+        run: |
+          dotnet restore TransferAssistant.Server/TransferAssistant.Server.csproj
+          dotnet restore TransferAssistant.Desktop/TransferAssistant.Desktop.csproj
+          dotnet restore TransferAssistant.IntegrationTests/TransferAssistant.IntegrationTests.csproj
+
+      - name: Build server
+        run: dotnet build TransferAssistant.Server/TransferAssistant.Server.csproj -c Debug --no-restore
+
+      - name: Build desktop
+        run: dotnet build TransferAssistant.Desktop/TransferAssistant.Desktop.csproj -c Debug --no-restore
+
+      - name: Build integration tests
+        run: dotnet build TransferAssistant.IntegrationTests/TransferAssistant.IntegrationTests.csproj -c Debug --no-restore
+
+      - name: Check web UI script syntax
+        run: node --check TransferAssistant.Server/wwwroot/app.js
+
+      - name: Run integration tests
+        run: dotnet run --project TransferAssistant.IntegrationTests/TransferAssistant.IntegrationTests.csproj -c Debug --no-build
