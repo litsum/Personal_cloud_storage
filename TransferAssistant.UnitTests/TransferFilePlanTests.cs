@@ -20,11 +20,21 @@ public sealed class TransferFilePlanTests : IDisposable
     [Fact]
     public void UsesPickedPathWithoutStaging()
     {
+        // No staging directory is needed or created when the picker already gave a local path.
         var target = TransferFilePlan.CreateDownloadTarget(
-            @"C:\downloads\report.pdf", _root, Guid.NewGuid());
+            @"C:\downloads\report.pdf", null, Guid.NewGuid());
 
         Assert.Equal(@"C:\downloads\report.pdf", target.TargetPath);
         Assert.Null(target.TemporaryPath);
+    }
+
+    [Fact]
+    public void RequiresStagingWhenPickerHasNoLocalPath()
+    {
+        var error = Assert.Throws<ArgumentException>(() =>
+            TransferFilePlan.CreateDownloadTarget(null, null, Guid.NewGuid()));
+
+        Assert.Equal("stagingDirectory", error.ParamName);
     }
 
     [Theory]

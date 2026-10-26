@@ -13,7 +13,7 @@ public static class TransferFileService
         TransferFilePlan.GetStagingDirectory(localApplicationData);
 
     public static DownloadTarget CreateDownloadTarget(
-        string? pickedPath, string stagingDirectory, Guid itemId) =>
+        string? pickedPath, string? stagingDirectory, Guid itemId) =>
         TransferFilePlan.CreateDownloadTarget(pickedPath, stagingDirectory, itemId);
 
     public static TransferItem CreatePendingFileItem(

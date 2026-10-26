@@ -770,9 +770,13 @@ public partial class MainView : UserControl
             if (picker is null) return;
             var selected = await picker.SaveFilePickerAsync(new FilePickerSaveOptions { SuggestedFileName = row.Item.FileName, Title = "接收文件" });
             if (selected is null) return;
+            // Only create a staging directory when the picker cannot give us a local path.
+            // On Windows/Linux the save picker normally returns one, and creating the staging
+            // directory eagerly used to fail in sandboxed profiles even though it was unused.
+            var pickedPath = selected.TryGetLocalPath();
             var target = TransferFileService.CreateDownloadTarget(
-                selected.TryGetLocalPath(),
-                TransferFileService.GetStagingDirectory(),
+                pickedPath,
+                pickedPath is null ? TransferFileService.GetStagingDirectory() : null,
                 row.Item.Id);
             var path = target.TargetPath;
             var temporaryPath = target.TemporaryPath;
