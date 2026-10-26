@@ -78,7 +78,8 @@
                   <StackPanel Spacing="5">
                     <TextBlock Text="{Binding Title}" TextWrapping="Wrap" MaxLines="3" FontSize="14" Foreground="#172F35" />
                     <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="#60777B" TextWrapping="Wrap" />
-                    <ProgressBar Classes="transfer" IsVisible="{Binding IsBusy}" Value="{Binding Percent}" />
+                    <!-- TransferRow.Percent is a 0..1 fraction; Avalonia's ProgressBar defaults to Maximum=100. -->
+                    <ProgressBar Classes="transfer" IsVisible="{Binding IsBusy}" Minimum="0" Maximum="1" Value="{Binding Percent}" />
                     <TextBlock Text="{Binding ProgressText}" IsVisible="{Binding IsBusy}" FontSize="11" Foreground="#177A61" TextWrapping="Wrap" />
                     <TextBlock Text="{Binding ErrorText}" IsVisible="{Binding HasError}" FontSize="11" Foreground="#B3402A" TextWrapping="Wrap" />
                   </StackPanel>
