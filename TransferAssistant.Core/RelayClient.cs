@@ -45,8 +45,8 @@ public sealed class RelayClient : IDisposable
             {
                 client.DefaultRequestHeaders.Add("X-Transfer-Key", TransferIdentity.KeyDigest(key));
                 client.DefaultRequestHeaders.Add("X-Device-Id", deviceId);
-                // HTTP/3 is opportunistic; Http3RequestHandler marks each request as 3.0 with
-                // RequestVersionOrLower so HTTP/2 and HTTP/1.1 remain valid fallbacks.
+                // HTTP/3 is requested explicitly; Http3RequestHandler sets RequestVersionExact so a
+                // failed QUIC negotiation is visible instead of silently downgrading.
             }
             catch
             {

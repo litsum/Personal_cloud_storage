@@ -18,6 +18,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TransferAssistant.Core", "T
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TransferAssistant.Server", "TransferAssistant.Server\TransferAssistant.Server.csproj", "{669FFF10-6EF7-4CD1-8D28-DD9E1D41DC96}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TransferAssistant.UnitTests", "TransferAssistant.UnitTests\TransferAssistant.UnitTests.csproj", "{456ED398-ACD3-4C66-9A81-62077E445079}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -44,6 +46,10 @@ Global
 		{669FFF10-6EF7-4CD1-8D28-DD9E1D41DC96}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{669FFF10-6EF7-4CD1-8D28-DD9E1D41DC96}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{669FFF10-6EF7-4CD1-8D28-DD9E1D41DC96}.Release|Any CPU.Build.0 = Release|Any CPU
+		{456ED398-ACD3-4C66-9A81-62077E445079}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{456ED398-ACD3-4C66-9A81-62077E445079}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{456ED398-ACD3-4C66-9A81-62077E445079}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{456ED398-ACD3-4C66-9A81-62077E445079}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

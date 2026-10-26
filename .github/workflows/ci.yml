@@ -33,6 +33,7 @@ jobs:
           dotnet restore TransferAssistant.Server/TransferAssistant.Server.csproj
           dotnet restore TransferAssistant.Desktop/TransferAssistant.Desktop.csproj
           dotnet restore TransferAssistant.IntegrationTests/TransferAssistant.IntegrationTests.csproj
+          dotnet restore TransferAssistant.UnitTests/TransferAssistant.UnitTests.csproj
 
       - name: Build server
         run: dotnet build TransferAssistant.Server/TransferAssistant.Server.csproj -c Debug --no-restore
@@ -42,6 +43,12 @@ jobs:
 
       - name: Build integration tests
         run: dotnet build TransferAssistant.IntegrationTests/TransferAssistant.IntegrationTests.csproj -c Debug --no-restore
+
+      - name: Build unit tests
+        run: dotnet build TransferAssistant.UnitTests/TransferAssistant.UnitTests.csproj -c Debug --no-restore
+
+      - name: Run unit tests
+        run: dotnet run --project TransferAssistant.UnitTests/TransferAssistant.UnitTests.csproj -c Debug --no-build
 
       - name: Check web UI script syntax
         run: node --check TransferAssistant.Server/wwwroot/app.js
