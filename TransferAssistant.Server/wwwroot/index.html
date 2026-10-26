@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>跨端传输 · 网页备用</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header><strong>跨端传输</strong><span>网页备用</span></header>
+  <main>
+    <section id="login">
+      <h1>连接传输空间</h1>
+      <p class="hint">网页是备用入口：文本和文件都经服务器中继，网页端的文件不参与局域网直连。</p>
+      <label for="key">个人密钥</label>
+      <div class="login-row"><input id="key" type="password" autocomplete="off" placeholder="输入与客户端相同的密钥"><button id="connect">连接</button></div>
+      <p id="secure-hint" class="hint warn" hidden></p>
+    </section>
+    <section id="workspace" hidden>
+      <div class="heading"><h1>跨端传输</h1><button id="logout" class="subtle">退出</button></div>
+      <div class="tabs" role="tablist" aria-label="传输类型">
+        <button id="text-tab" class="tab active" role="tab" aria-selected="true">文本</button>
+        <button id="file-tab" class="tab" role="tab" aria-selected="false">文件</button>
+      </div>
+      <form id="send-form"><label for="message">发送文本</label><textarea id="message" rows="5" placeholder="输入要传输的文本"></textarea><button>发送</button></form>
+      <form id="file-form" hidden><label for="file">发送文件</label><div class="file-row"><input id="file" type="file"><button id="upload">上传</button></div><progress id="upload-progress" max="100" value="0" hidden></progress><small id="upload-state"></small><p class="hint">网页端上传与下载均通过服务器中继；局域网直连文件请用桌面或 Android 客户端接收。</p></form>
+      <p class="hint">复制文本优先使用浏览器剪贴板 API（需要 HTTPS 或 localhost，并允许剪贴板权限）；不可用时自动回退到旧式复制，仍失败请手动选中文本复制。</p>
+      <div class="heading history"><h2 id="list-title">最近 10 条文本</h2><button id="refresh" class="subtle">刷新</button></div>
+      <div id="items"></div>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

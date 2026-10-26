@@ -1,0 +1,16 @@
+**/bin/
+**/obj/
+**/storage/
+.vs/
+deploy/
+
+# Local test/verification scratch data and logs
+.tmp*
+*.log
+*.user
+*.suo
+TestResults/
+
+# Binary artifacts kept outside source control
+/Screenshot_*.jpg
+/*.pdf
