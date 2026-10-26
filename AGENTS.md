@@ -26,7 +26,7 @@ dotnet run --project TransferAssistant.UnitTests
 dotnet run --project TransferAssistant.IntegrationTests
 ```
 
-单元测试是 xUnit v3 控制台程序，使用项目内置的 in-process runner；不要改用 `dotnet test`（本机 VSTest 枚举进程会被拒绝）。当前共 37 项，覆盖身份/房间、设置原子读写、客户端 URL 与下载校验、进度模型和文件下载规划。
+单元测试是 xUnit v3 控制台程序，使用项目内置的 in-process runner；不要改用 `dotnet test`（本机 VSTest 枚举进程会被拒绝）。当前共 41 项，覆盖身份/房间、设置原子读写、客户端 URL 与下载校验、进度模型、文件下载规划，以及 `MainViewModel` 的标签/会话模式。
 
 集成测试是控制台程序，不是 xUnit 项目；失败时抛出异常并返回非零退出码。它有以下固定依赖：
 
@@ -85,16 +85,16 @@ dotnet build TransferAssistant.Browser/TransferAssistant.Browser.csproj
 | `TransferAssistant.Browser/` | 独立的 Avalonia WebAssembly 客户端，未加入解决方案。 |
 | `TransferAssistant.Server/` | Minimal API、房间持久化、文件中继、v2 分块上传（`UploadManager`），以及内置的备用网页 UI `wwwroot/`。 |
 | `TransferAssistant.IntegrationTests/` | 控制台集成测试和远程冒烟入口。 |
-| `TransferAssistant.UnitTests/` | xUnit v3 控制台单元测试；只引用 Core，不引用 Avalonia 或平台项目。 |
+| `TransferAssistant.UnitTests/` | xUnit v3 控制台单元测试；引用 Core 和共享 UI 项目，覆盖纯逻辑与 `MainViewModel` 状态机。 |
 | `docs/` | 面向新工程师的架构与安全说明；`ARCHITECTURE.md` 描述组件、协议和数据流，`SECURITY.md` 描述信任边界、威胁和限制。 |
 | `tools/CertificateTool/` | 生成自签名服务器证书并输出 SHA-256 指纹。 |
 | `deploy/` | 已忽略的发布产物和部署脚本；不是源码事实来源。 |
 
 ### UI 逻辑的实际位置
 
-`TransferAssistant/ViewModels/MainViewModel.cs` 仍是模板占位。连接、剪贴板同步、发送/接收文件和设置逻辑实际都在 `TransferAssistant/Views/MainView.axaml.cs`，界面在 `Views/MainView.axaml`。文件路径与 staging 规则在 `TransferAssistant.Core/TransferFilePlan.cs`（可单测），Avalonia 文件适配在 `TransferAssistant/Services/TransferFileService.cs`，进度行状态在 `TransferAssistant/Views/TransferRow.cs`。
+共享 UI 采用 MVVM：`TransferAssistant/ViewModels/MainViewModel.cs` 持有连接、剪贴板同步、发送/接收、设置和列表状态，并暴露 `ICommand` 绑定；`TransferAssistant/Views/MainView.axaml.cs` 只保留拖放回调和 `AvaloniaUserInteraction` 的构造，是薄视图层。剪贴板与文件选择器边界在 `TransferAssistant/Services/IUserInteraction.cs`，Avalonia 实现在 `AvaloniaUserInteraction.cs`。文件路径与 staging 规则在 `TransferAssistant.Core/TransferFilePlan.cs`（可单测），Avalonia 文件适配在 `TransferAssistant/Services/TransferFileService.cs`，进度行状态在 `TransferAssistant/Views/TransferRow.cs`。
 
-在完成明确的 MVVM 迁移前，优先在现有 code-behind 中做最小改动。`MainView.axaml` 使用 `x:CompileBindings="False"`，控件通过 `x:Name` 和事件处理器连接；重命名控件时必须同步修改对应 `.axaml.cs`。
+`MainView.axaml` 使用 `x:CompileBindings="False"`，通过 `DataContext` 绑定到 `MainViewModel`；拖放仍由 code-behind 接收后转交 view model。新增界面行为应优先加属性/命令到 view model，而不是回到 code-behind。
 
 ## 必须保持的不变量
 
@@ -126,7 +126,7 @@ dotnet build TransferAssistant.Browser/TransferAssistant.Browser.csproj
 
 - `TransferAssistant.Core/TransferProgress.cs` 是 UI 唯一的进度模型：`Transferred`/`Total` 是逻辑载荷字节，`Resumed` 是本次尝试开始前已有的字节（复用上传会话或残留 `.partial`），`Compressed` 是压缩后实际发送的线上字节（0 表示不可测量，例如旧版单请求上传），`Legacy` 表示服务端只支持旧接口。新增进度信息应扩展这个记录，不要把格式化字符串塞进 Core。
 - `RelayClient` 和 `LanPeerService` 只通过 `IProgress<TransferProgress>` 上报，且回调可能在工作线程上触发；UI 必须通过 `Dispatcher.UIThread` 或代理进度包装后再改控件。
-- `TransferAssistant/Views/TransferRow.cs` 的 `TransferRow` 负责把进度渲染成进度条、百分比、速度与剩余时间；`Begin/Report/Complete/Fail/Refresh/UpdateDetail` 是记录级状态机，`MainView` 的 `TrackTransfer/UntrackTransfer` 负责集合生命周期。失败必须保留错误原因（`LastError`），重试按钮依赖它；`TransferToken` 是记录级取消令牌，取消后仍要保留已下载的 `.partial` 以便续传。
+- `TransferAssistant/Views/TransferRow.cs` 的 `TransferRow` 负责把进度渲染成进度条、百分比、速度与剩余时间；`Begin/Report/Complete/Fail/Refresh/UpdateDetail` 是记录级状态机，`MainViewModel` 的 `TrackTransfer/UntrackTransfer` 负责集合生命周期。失败必须保留错误原因（`LastError`），重试按钮依赖它；`TransferToken` 是记录级取消令牌，取消后仍要保留已下载的 `.partial` 以便续传。
 - 已完成的文件行不显示取消/重试；失败行显示重试；正在进行或可取消的行显示取消。改动这些可见状态时同步更新 `AGENTS.md`、`README.md` 和 `docs/ARCHITECTURE.md`。
 
 ### 连接与错误提示

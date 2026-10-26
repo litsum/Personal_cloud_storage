@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\TransferAssistant.Core\TransferAssistant.Core.csproj" />
+    <ProjectReference Include="..\TransferAssistant\TransferAssistant.csproj" />
   </ItemGroup>
 
 </Project>

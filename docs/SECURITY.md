@@ -78,7 +78,7 @@ flowchart TB
 
 - 服务端设置 `TLS_CERT_PATH` 后固定监听所有网卡 `5077` 的 HTTPS；未设置时读取 `LISTEN_URL`（默认 `http://127.0.0.1:5077`）。生产部署必须设置证书。
 - 证书由 `tools/CertificateTool` 生成（RSA 3072、SAN 为 IP、有效期约 2 年）；`deploy/server.pfx` 已被忽略，不能提交或写入日志。
-- 客户端只在服务器地址等于默认 `ServerDefaults.Url` 时传入指纹（`MainView.axaml.cs` 的 `ConnectAsync`）；此时 `RelayClient` 的自定义校验回调仅在指纹匹配时接受连接，固定校验取代系统信任链。
+- 客户端只在服务器地址等于默认 `ServerDefaults.Url` 时传入指纹（`MainViewModel.ConnectAsync`）；此时 `RelayClient` 的自定义校验回调仅在指纹匹配时接受连接，固定校验取代系统信任链。
 - 更换服务器证书必须同时更新 `ServerDefaults.CertificateSha256` 并重新分发客户端，不能通过关闭校验“修复”连接。
 - 浏览器访问自签名证书会提示不受信任；用户接受例外才可继续。网页端不做指纹固定，属首次信任（TOFU）。
 - 服务端未配置 HSTS/HTTPS 重定向/CSP/X-Frame-Options 等安全响应头。
@@ -202,7 +202,7 @@ flowchart TB
 本次在本地（非生产）完成的验证（2026-10-26）：
 
 - 以 SDK 8.0.427 构建 Server、Desktop、Core 成功，0 警告/0 错误。
-- 单元测试 **37/37 PASS**（xUnit v3 in-process runner）。
+- 单元测试 **41/41 PASS**（xUnit v3 in-process runner）。
 - 集成测试 **17/17 PASS**：健康/就绪、无密钥 401、文本原文、SSE、32 MiB 中继、v2 gzip 分块/状态/完成/去重、下载 `.partial` 续传、配额与 TTL 清理、超长文本/超大请求体 413、损坏房间恢复、局域网直连、校验失败保护、重启恢复。
 - 网页源码通过 `node --check`；源码检查确认无 `innerHTML`、安全上下文缺失时的禁用逻辑就位（未做浏览器实测）。
 - HTTP/3：自签名证书 + `ENABLE_HTTP3=1` 启动，HTTP/1.1 与 HTTP/2 返回 200，强制 HTTP/3 返回 200；`RelayClient` + `TRANSFER_HTTP3=1` 完成 5 MiB v2 上传并返回正确 SHA-256。本机 `curl` 不带 HTTP/2/3 支持，协议协商用 .NET `HttpClient` 验证。

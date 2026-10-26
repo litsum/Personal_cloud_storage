@@ -7,6 +7,6 @@
         mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="450"
         x:Class="TransferAssistant.Views.MainWindow"
         Icon="/Assets/avalonia-logo.ico"
-        Title="跨端传输" Width="920" Height="680" MinWidth="420" MinHeight="540">
+        Title="跨端传输" Width="920" Height="600" MinWidth="420" MinHeight="520">
         <views:MainView />
 </Window>

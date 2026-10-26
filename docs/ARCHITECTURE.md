@@ -33,7 +33,7 @@ flowchart LR
 | 路径 | 产物 / 入口 | 职责 |
 | --- | --- | --- |
 | `TransferAssistant.Core/` | 类库 | `RelayClient`、`LanPeerService`、`TransferIdentity`、`ClientSettingsStore`、`UploadProtocol`、`TransferItem`、`ServerDefaults`、`ProgressStreamContent` |
-| `TransferAssistant/` | 共享 Avalonia UI | `Views/MainView.axaml` 与 `Views/MainView.axaml.cs`；`Views/TransferRow.cs`（进度行状态）；`Services/TransferFileService.cs`（Avalonia 文件适配）；`TransferFilePlan` 的纯规则在 Core；`MainViewModel` 仍是占位；`ClipboardChangeHub`、`MobileSyncHub` |
+| `TransferAssistant/` | 共享 Avalonia UI | `ViewModels/MainViewModel.cs`（全部界面状态、命令、连接/剪贴板/传输编排）；`Views/MainView.axaml` 与极薄的 `Views/MainView.axaml.cs`（拖放与平台适配）；`Views/TransferRow.cs`（进度行状态）；`Services/IUserInteraction.cs` + `AvaloniaUserInteraction.cs`（剪贴板/文件选择器边界）；`Services/TransferFileService.cs`（Avalonia 文件适配）；`TransferFilePlan` 的纯规则在 Core；`ClipboardChangeHub`、`MobileSyncHub` |
 | `TransferAssistant.Desktop/` | Avalonia 桌面应用 | Windows/Linux 入口；Windows `WM_CLIPBOARDUPDATE` 与 X11 XFixes 监听 |
 | `TransferAssistant.Android/` | Android APK | 主 Activity、前台剪贴板同步服务 `ClipboardSyncService` |
 | `TransferAssistant.Browser/` | WASM 客户端 | 独立 Avalonia WebAssembly 项目，**不在** `TransferAssistant.sln` |
@@ -201,7 +201,7 @@ sequenceDiagram
 
 - `RelayClient.WatchAsync` 断线后每 5 秒重连；事件只是“有变化”的信号，客户端收到后重新 `GET /api/items`。
 - 网页备用 UI 不订阅 SSE，连接成功后每 10 秒轮询。
-- 共享 UI 逻辑在 `MainView.axaml.cs`：`ConnectAsync` 先 `GetItemsAsync` 成功再替换旧客户端；`RunSafeAsync` 统一处理异常；`_connectGate/_refreshGate/_fileGate` 防止重入；`_sessionEpoch` 丢弃旧会话的迟到结果。文件路径与 staging 规则在 `TransferFilePlan`，Avalonia 文件适配在 `TransferFileService`，进度行状态在 `TransferRow`。
+- 共享 UI 采用 MVVM：`MainViewModel` 持有连接、剪贴板、发送/接收、设置与列表状态，并暴露可绑定命令；`MainView.axaml.cs` 只保留拖放回调和 `AvaloniaUserInteraction` 的构造。`ConnectAsync` 先 `GetItemsAsync` 成功再替换旧客户端；`RunSafeAsync` 统一处理异常；`_connectGate/_refreshGate/_fileGate` 防止重入；`_sessionEpoch` 丢弃旧会话的迟到结果。文件路径与 staging 规则在 `TransferFilePlan`，Avalonia 文件适配在 `TransferFileService`，进度行状态在 `TransferRow`。
 - 文件发送：发现同房间 peer 时走局域网直连并登记元数据，否则走 v2/旧版中继。
 - 接收：中继记录走 HTTP（支持续传），直连记录走局域网 TCP；成功后统一确认接收。
 - 文本界面显示最近 10 条，服务端保留最近 200 条。
@@ -320,7 +320,7 @@ dotnet run --project TransferAssistant.IntegrationTests -- remote https://118.25
 本次验证（2026-10-26）：
 
 - Server、Desktop 构建成功，0 警告/0 错误。
-- 单元测试 **37/37 PASS**（xUnit v3 in-process runner）。
+- 单元测试 **41/41 PASS**（xUnit v3 in-process runner；新增 `MainViewModel` 标签/会话模式测试）。
 - 集成测试 **17/17 PASS**：健康/就绪、无密钥 401、文本原文、SSE、32 MiB 中继、v2 gzip 分块/状态/完成/去重、下载 `.partial` 续传、配额与 TTL 清理、超长文本/超大请求体 413、损坏房间恢复、局域网直连、校验失败保护、重启恢复。
 - HTTP/3 在本机以自签名证书 + `ENABLE_HTTP3=1` 启动，HTTP/1.1、HTTP/2、强制 HTTP/3 分别返回 200；`RelayClient` 以 `TRANSFER_HTTP3=1` 完成 v2 上传（5 MiB，服务器返回正确 SHA-256）。本机 `curl` 不带 HTTP/2/3 支持，所以协议协商用 .NET `HttpClient` 验证。
 - **未验证**：桌面端完整手工交互、Android 真机、Linux 图形会话、生产环境、反向代理下的 Range/分块行为。

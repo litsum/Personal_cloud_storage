@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using TransferAssistant.Core;
 
-namespace TransferAssistant.Views;
+namespace TransferAssistant.ViewModels;
 
 /// <summary>
 /// One row of the transfer list. Implements change notification so a running transfer can update

@@ -20,6 +20,10 @@
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Foreground" Value="Black" />
+    </Style>
+    <Style Selector="Button.tab.active">
+      <Setter Property="Foreground" Value="#177A61" />
     </Style>
     <Style Selector="ProgressBar.transfer">
       <Setter Property="Height" Value="6" />
@@ -28,83 +32,105 @@
       <Setter Property="Background" Value="#E3ECEA" />
     </Style>
   </UserControl.Styles>
-  <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Background="#F5F7F7">
-    <Border Grid.Row="0" Background="#172F35" Padding="24,16">
-      <Grid RowDefinitions="Auto,Auto">
-        <StackPanel Spacing="2">
-          <TextBlock Text="跨端传输" FontSize="20" Foreground="White" />
-          <TextBlock Text="文件与剪贴板" FontSize="12" Foreground="#B4CED0" />
-        </StackPanel>
-        <TextBlock x:Name="ConnectionStatus" Grid.Row="1" Text="未连接" Foreground="#D2DFDF" TextWrapping="Wrap" Margin="0,5,0,0" FontSize="12" />
-      </Grid>
+  <DockPanel LastChildFill="True" Background="#F5F7F7">
+    <Border DockPanel.Dock="Top" Background="#172F35" Padding="24,10">
+      <StackPanel Spacing="2">
+        <TextBlock Text="跨端传输" FontSize="20" Foreground="White" />
+        <TextBlock Text="文件与剪贴板" FontSize="12" Foreground="#B4CED0" />
+        <TextBlock Text="{Binding Status}" Foreground="#D2DFDF" TextWrapping="Wrap" Margin="0,5,0,0" FontSize="12" />
+      </StackPanel>
     </Border>
-    <Border Grid.Row="1" Background="White" BorderBrush="#DBE4E3" BorderThickness="0,0,0,1" Padding="24,18">
-      <StackPanel Spacing="10">
+    <Border DockPanel.Dock="Top" Background="White" BorderBrush="#DBE4E3" BorderThickness="0,0,0,1" Padding="24,10">
+      <StackPanel Spacing="6">
         <TextBlock Text="设备连接" FontSize="14" Foreground="#18353A" />
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-          <TextBox x:Name="KeyBox" PasswordChar="●" Watermark="输入自定义密钥" />
-          <Button Grid.Column="1" Content="复制" Click="CopyKeyClicked" />
+          <TextBox Text="{Binding Key, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                   IsReadOnly="{Binding IsKeyReadOnly}"
+                   RevealPassword="{Binding ShowKey}"
+                   PasswordChar="●"
+                   Watermark="输入自定义密钥" />
+          <Button Grid.Column="1" Content="复制" Command="{Binding CopyKeyCommand}" />
         </Grid>
-        <CheckBox x:Name="ShowKeyBox" Content="显示密钥" Checked="ShowKeyChanged" Unchecked="ShowKeyChanged" />
-        <StackPanel x:Name="SessionModePanel" Orientation="Horizontal" Spacing="16">
-          <RadioButton x:Name="SaveLoginMode" GroupName="SessionMode" Content="保存登录态" Checked="SessionModeChanged" />
-          <RadioButton x:Name="TemporaryMode" GroupName="SessionMode" Content="仅本次传输" IsChecked="True" Checked="SessionModeChanged" />
+        <CheckBox Content="显示密钥" IsChecked="{Binding ShowKey, Mode=TwoWay}" />
+        <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding ShowSessionMode}">
+          <RadioButton GroupName="SessionMode"
+                       Content="保存登录态"
+                       IsChecked="{Binding RememberLogin, Mode=TwoWay}"
+                       IsEnabled="{Binding CanEditSessionMode}" />
+          <RadioButton GroupName="SessionMode"
+                       Content="仅本次传输"
+                       IsChecked="{Binding IsTemporary, Mode=TwoWay}"
+                       IsEnabled="{Binding CanEditSessionMode}" />
         </StackPanel>
         <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-          <Button x:Name="LogoutButton" Content="退出" Click="LogoutClicked" IsVisible="False" />
-          <Button x:Name="ConnectButton" Content="创建 / 登录" Classes="primary" Click="ConnectClicked" />
+          <Button Content="退出" Command="{Binding LogoutCommand}" IsVisible="{Binding ShowLogout}" />
+          <Button Content="创建 / 登录" Classes="primary" Command="{Binding ConnectCommand}" IsVisible="{Binding ShowConnect}" />
         </StackPanel>
       </StackPanel>
     </Border>
-    <Border Grid.Row="2" Background="White" BorderBrush="#DBE4E3" BorderThickness="0,0,0,1" Padding="24,0">
+    <Border DockPanel.Dock="Top" Background="White" BorderBrush="#DBE4E3" BorderThickness="0,0,0,1" Padding="24,0">
       <Grid ColumnDefinitions="*,*,*" ColumnSpacing="4">
-        <Button x:Name="ClipboardTab" Classes="tab" Content="剪贴板" Click="ClipboardTabClicked" Foreground="#177A61" HorizontalAlignment="Stretch" />
-        <Button x:Name="FilesTab" Grid.Column="1" Classes="tab" Content="文件" Click="FilesTabClicked" HorizontalAlignment="Stretch" />
-        <Button x:Name="SettingsTab" Grid.Column="2" Classes="tab" Content="设置" Click="SettingsTabClicked" HorizontalAlignment="Stretch" />
+        <Button Classes="tab" Classes.active="{Binding IsClipboardTab}" Content="剪贴板"
+                Command="{Binding ShowClipboardCommand}" HorizontalAlignment="Stretch" />
+        <Button Grid.Column="1" Classes="tab" Classes.active="{Binding IsFilesTab}" Content="文件"
+                Command="{Binding ShowFilesCommand}" HorizontalAlignment="Stretch" />
+        <Button Grid.Column="2" Classes="tab" Classes.active="{Binding IsSettingsTab}" Content="设置"
+                Command="{Binding ShowSettingsCommand}" HorizontalAlignment="Stretch" />
       </Grid>
     </Border>
-    <Grid x:Name="ContentPanel" Grid.Row="3" Margin="24,16" RowDefinitions="Auto,*">
-      <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Margin="0,0,0,12">
-        <TextBlock x:Name="SectionTitle" Text="最近 10 条剪贴板" FontSize="16" Foreground="#18353A" VerticalAlignment="Center" />
-        <Button x:Name="RefreshButton" Grid.Column="1" Content="↻" ToolTip.Tip="刷新列表" Click="RefreshClicked" />
-        <Button x:Name="AddFileButton" Grid.Column="2" Content="发送文件" Classes="primary" Click="SendFileClicked" IsVisible="False" />
-      </Grid>
-      <ScrollViewer x:Name="ItemScrollViewer" Grid.Row="1" Background="Transparent">
-        <ItemsControl x:Name="ItemList">
-          <ItemsControl.ItemTemplate>
-            <DataTemplate>
-              <Border Background="White" BorderBrush="#DBE4E3" BorderThickness="1" CornerRadius="5" Padding="14" Margin="0,0,0,8">
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                  <StackPanel Spacing="5">
-                    <TextBlock Text="{Binding Title}" TextWrapping="Wrap" MaxLines="3" FontSize="14" Foreground="#172F35" />
-                    <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="#60777B" TextWrapping="Wrap" />
-                    <!-- TransferRow.Percent is a 0..1 fraction; Avalonia's ProgressBar defaults to Maximum=100. -->
-                    <ProgressBar Classes="transfer" IsVisible="{Binding IsBusy}" Minimum="0" Maximum="1" Value="{Binding Percent}" />
-                    <TextBlock Text="{Binding ProgressText}" IsVisible="{Binding IsBusy}" FontSize="11" Foreground="#177A61" TextWrapping="Wrap" />
-                    <TextBlock Text="{Binding ErrorText}" IsVisible="{Binding HasError}" FontSize="11" Foreground="#B3402A" TextWrapping="Wrap" />
-                  </StackPanel>
-                  <StackPanel Grid.Column="1" Spacing="6" VerticalAlignment="Center">
-                    <Button Content="{Binding ActionLabel}" Tag="{Binding}" Click="ItemActionClicked" />
-                    <Button Content="取消" Tag="{Binding}" Click="CancelItemClicked" IsVisible="{Binding IsBusy}" />
-                  </StackPanel>
-                </Grid>
-              </Border>
-            </DataTemplate>
-          </ItemsControl.ItemTemplate>
-        </ItemsControl>
-      </ScrollViewer>
-    </Grid>
-    <StackPanel x:Name="SettingsPanel" Grid.Row="3" Margin="24,16" Spacing="12" IsVisible="False">
-      <TextBlock Text="服务器地址" FontSize="16" Foreground="#18353A" />
-      <TextBox x:Name="ServerUrlBox" Watermark="https://服务器地址:端口" />
-      <Button Content="保存地址" Classes="primary" Click="SaveServerClicked" HorizontalAlignment="Left" />
-      <TextBlock x:Name="SettingsMessage" Foreground="#60777B" TextWrapping="Wrap" />
-    </StackPanel>
-    <Border Grid.Row="4" Background="White" BorderBrush="#DBE4E3" BorderThickness="0,1,0,0" Padding="24,14">
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#DBE4E3" BorderThickness="0,1,0,0" Padding="24,8">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-        <TextBox x:Name="MessageInput" Watermark="输入文本，保留原始换行与空格" AcceptsReturn="True" MinHeight="55" TextWrapping="Wrap" />
-        <Button x:Name="SendTextButton" Grid.Column="1" Content="发送文本" Classes="primary" Click="SendTextClicked" VerticalAlignment="Bottom" />
+        <TextBox Text="{Binding MessageInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                 Watermark="输入文本，保留原始换行与空格" AcceptsReturn="True" MinHeight="46" TextWrapping="Wrap" />
+        <Button Grid.Column="1" Content="发送文本" Classes="primary"
+                Command="{Binding SendTextCommand}" VerticalAlignment="Bottom" />
       </Grid>
     </Border>
-  </Grid>
+    <Grid>
+      <Grid Margin="24,10" RowDefinitions="Auto,*" IsVisible="{Binding ShowContent}">
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Margin="0,0,0,10">
+          <TextBlock Text="{Binding SectionTitle}" FontSize="16" Foreground="#18353A" VerticalAlignment="Center" />
+          <Button Grid.Column="1" Content="↻" ToolTip.Tip="刷新列表" Command="{Binding RefreshCommand}" />
+          <Button Grid.Column="2" Content="发送文件" Classes="primary"
+                  Command="{Binding PickAndSendFileCommand}"
+                  IsVisible="{Binding ShowAddFile}" />
+        </Grid>
+        <ScrollViewer Grid.Row="1" Background="Transparent">
+          <ItemsControl ItemsSource="{Binding CurrentItems}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Border Background="White" BorderBrush="#DBE4E3" BorderThickness="1" CornerRadius="5" Padding="14" Margin="0,0,0,8">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <StackPanel Spacing="5">
+                      <TextBlock Text="{Binding Title}" TextWrapping="Wrap" MaxLines="3" FontSize="14" Foreground="#172F35" />
+                      <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="#60777B" TextWrapping="Wrap" />
+                      <!-- TransferRow.Percent is a 0..1 fraction; Avalonia's ProgressBar defaults to Maximum=100. -->
+                      <ProgressBar Classes="transfer" IsVisible="{Binding IsBusy}" Minimum="0" Maximum="1" Value="{Binding Percent}" />
+                      <TextBlock Text="{Binding ProgressText}" IsVisible="{Binding IsBusy}" FontSize="11" Foreground="#177A61" TextWrapping="Wrap" />
+                      <TextBlock Text="{Binding ErrorText}" IsVisible="{Binding HasError}" FontSize="11" Foreground="#B3402A" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Spacing="6" VerticalAlignment="Center">
+                      <Button Content="{Binding ActionLabel}"
+                              Command="{Binding $parent[ItemsControl].DataContext.ActOnItemCommand}"
+                              CommandParameter="{Binding}" />
+                      <Button Content="取消" IsVisible="{Binding IsBusy}"
+                              Command="{Binding $parent[ItemsControl].DataContext.CancelItemCommand}"
+                              CommandParameter="{Binding}" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+      </Grid>
+      <StackPanel Margin="24,10" Spacing="12" IsVisible="{Binding IsSettingsTab}">
+        <TextBlock Text="服务器地址" FontSize="16" Foreground="#18353A" />
+        <TextBox Text="{Binding ServerUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                 Watermark="https://服务器地址:端口" />
+        <Button Content="保存地址" Classes="primary" Command="{Binding SaveServerCommand}" HorizontalAlignment="Left" />
+        <TextBlock Text="{Binding SettingsMessage}" Foreground="#60777B" TextWrapping="Wrap" />
+      </StackPanel>
+    </Grid>
+  </DockPanel>
 </UserControl>

@@ -55,7 +55,7 @@ dotnet run --project TransferAssistant.UnitTests
 dotnet run --project TransferAssistant.IntegrationTests
 ```
 
-单元测试使用 xUnit v3 的 in-process runner，共 37 项，覆盖身份/房间、设置原子读写、客户端 URL 与下载校验、进度模型和文件下载规划。集成测试覆盖事件推送、原样换行与 HTML 字符、密钥隔离、二进制文件校验、32 MiB 中继、v2 gzip 分块上传与去重、下载续传、房间配额与 TTL 清理、超长文本/超大请求体、健康/就绪探针、局域网发现和直连、接收状态、错误校验不覆盖已有文件，以及服务端重启恢复记录。测试从仓库外临时目录启动服务端，并通过 `/healthz` 轮询就绪；通常约 20 秒。
+单元测试使用 xUnit v3 的 in-process runner，共 41 项，覆盖身份/房间、设置原子读写、客户端 URL 与下载校验、进度模型、文件下载规划，以及 `MainViewModel` 的标签/会话模式。集成测试覆盖事件推送、原样换行与 HTML 字符、密钥隔离、二进制文件校验、32 MiB 中继、v2 gzip 分块上传与去重、下载续传、房间配额与 TTL 清理、超长文本/超大请求体、健康/就绪探针、局域网发现和直连、接收状态、错误校验不覆盖已有文件，以及服务端重启恢复记录。测试从仓库外临时目录启动服务端，并通过 `/healthz` 轮询就绪；通常约 20 秒。
 
 ## 安全边界
 
