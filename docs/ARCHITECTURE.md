@@ -1,6 +1,6 @@
 # 跨端传输助手：架构说明
 
-> 本文描述**当前 checkout 的实现**（`C:\Users\ASUS\Downloads\Super_File_Transfer_Assistant`，2026-10-26）。仓库没有 Git 元数据，无法用提交号标识版本；为避免行号漂移，本文以文件、类型和方法名定位，不把具体行号当作契约。源码与测试才是事实来源；`README.md`、`ppt随记.txt` 属于产品/部署说明，已知差异在第 10 节列出。
+> 本文描述**当前 checkout 的实现**（`C:\Users\ASUS\Downloads\Super_File_Transfer_Assistant`，2026-10-26）。仓库已初始化 Git（`main` 分支）并有 GitHub Actions CI；为避免行号漂移，本文以文件、类型和方法名定位，不把具体行号当作契约。源码与测试才是事实来源；`README.md`、`ppt随记.txt` 属于产品/部署说明，已知差异在第 10 节列出。
 
 ## 1. 系统组成
 
@@ -33,12 +33,13 @@ flowchart LR
 | 路径 | 产物 / 入口 | 职责 |
 | --- | --- | --- |
 | `TransferAssistant.Core/` | 类库 | `RelayClient`、`LanPeerService`、`TransferIdentity`、`ClientSettingsStore`、`UploadProtocol`、`TransferItem`、`ServerDefaults`、`ProgressStreamContent` |
-| `TransferAssistant/` | 共享 Avalonia UI | `Views/MainView.axaml` 与 `Views/MainView.axaml.cs`；`MainViewModel` 仍是占位；`ClipboardChangeHub`、`MobileSyncHub` |
+| `TransferAssistant/` | 共享 Avalonia UI | `Views/MainView.axaml` 与 `Views/MainView.axaml.cs`；`Views/TransferRow.cs`（进度行状态）；`Services/TransferFileService.cs`（Avalonia 文件适配）；`TransferFilePlan` 的纯规则在 Core；`MainViewModel` 仍是占位；`ClipboardChangeHub`、`MobileSyncHub` |
 | `TransferAssistant.Desktop/` | Avalonia 桌面应用 | Windows/Linux 入口；Windows `WM_CLIPBOARDUPDATE` 与 X11 XFixes 监听 |
 | `TransferAssistant.Android/` | Android APK | 主 Activity、前台剪贴板同步服务 `ClipboardSyncService` |
 | `TransferAssistant.Browser/` | WASM 客户端 | 独立 Avalonia WebAssembly 项目，**不在** `TransferAssistant.sln` |
 | `TransferAssistant.Server/` | `net8.0` Web 应用 | Minimal API、房间持久化、中继文件、v2 分块上传、`wwwroot/` 备用 UI |
 | `TransferAssistant.IntegrationTests/` | 控制台程序 | 本机集成测试与远程冒烟入口；不是 xUnit |
+| `TransferAssistant.UnitTests/` | xUnit v3 控制台程序 | `TransferIdentity`、`ClientSettingsStore`、`RelayClient` 校验、`TransferProgress`、`TransferFilePlan` 等纯逻辑单测 |
 | `tools/CertificateTool/` | 控制台工具 | 生成自签名证书并输出 SHA-256 指纹 |
 | `deploy/` | 部署产物 | 已被忽略；`deploy/server-web/` 是旧网页副本，不是源码 |
 
@@ -200,7 +201,7 @@ sequenceDiagram
 
 - `RelayClient.WatchAsync` 断线后每 5 秒重连；事件只是“有变化”的信号，客户端收到后重新 `GET /api/items`。
 - 网页备用 UI 不订阅 SSE，连接成功后每 10 秒轮询。
-- 共享 UI 逻辑在 `MainView.axaml.cs`：`ConnectAsync` 先 `GetItemsAsync` 成功再替换旧客户端；`RunSafeAsync` 统一处理异常；`_connectGate/_refreshGate/_fileGate` 防止重入；`_sessionEpoch` 丢弃旧会话的迟到结果。
+- 共享 UI 逻辑在 `MainView.axaml.cs`：`ConnectAsync` 先 `GetItemsAsync` 成功再替换旧客户端；`RunSafeAsync` 统一处理异常；`_connectGate/_refreshGate/_fileGate` 防止重入；`_sessionEpoch` 丢弃旧会话的迟到结果。文件路径与 staging 规则在 `TransferFilePlan`，Avalonia 文件适配在 `TransferFileService`，进度行状态在 `TransferRow`。
 - 文件发送：发现同房间 peer 时走局域网直连并登记元数据，否则走 v2/旧版中继。
 - 接收：中继记录走 HTTP（支持续传），直连记录走局域网 TCP；成功后统一确认接收。
 - 文本界面显示最近 10 条，服务端保留最近 200 条。
@@ -227,7 +228,7 @@ sequenceDiagram
 ```
 
 - `TransferAssistant.Core/TransferProgress.cs` 是唯一的进度模型：`Transferred`/`Total` 为逻辑载荷字节，`Resumed` 是本次尝试前已有字节，`Compressed` 为压缩后线上字节（0 表示不可测量），`Legacy` 表示服务端只支持旧接口。
-- `MainView.axaml.cs` 中的 `TransferRow` 按记录维护状态：`Begin` → `Report` → `Complete`/`Fail`，`UpdateDetail` 写文件大小/传输方式/状态，`LastError` 供重试提示，`TransferToken` 是该记录的取消令牌。
+- `TransferAssistant/Views/TransferRow.cs` 的 `TransferRow` 按记录维护状态：`Begin` → `Report` → `Complete`/`Fail`，`UpdateDetail` 写文件大小/传输方式/状态，`LastError` 供重试提示，`TransferToken` 是该记录的取消令牌。
 - 取消后保留 `.partial` 与 sidecar，重试时 `DownloadAsync` 会从已下载字节处 `Range` 续传；上传重试会重新 `POST /api/v2/uploads` 并跳过 `uploadedChunks`。
 - 局域网直连没有断点续传，取消或失败后重试会从头开始。
 
@@ -306,10 +307,11 @@ sequenceDiagram
 ```powershell
 dotnet build TransferAssistant.Server/TransferAssistant.Server.csproj
 dotnet build TransferAssistant.Desktop/TransferAssistant.Desktop.csproj
+dotnet run --project TransferAssistant.UnitTests
 dotnet run --project TransferAssistant.IntegrationTests
 ```
 
-集成测试是控制台程序，不是 xUnit；需要先构建 **Debug** 服务端 DLL，并占用 TCP 5089（第二个测试服务端 5090）与 UDP 5078。测试会启动/停止服务端并清理临时目录，通常需要约 20 秒（含 11 秒 TTL 测试）。远程冒烟会访问生产服务，只有明确授权时才运行：
+单元测试是 xUnit v3 控制台程序，使用项目内置的 in-process runner；不要用 `dotnet test`（本机 VSTest 枚举进程会被拒绝）。集成测试是控制台程序，不是 xUnit；需要先构建 **Debug** 服务端 DLL，并占用 TCP 5089（第二个测试服务端 5090）与 UDP 5078。测试会启动/停止服务端并清理临时目录，通常需要约 20 秒（含 11 秒 TTL 测试）。远程冒烟会访问生产服务，只有明确授权时才运行：
 
 ```powershell
 dotnet run --project TransferAssistant.IntegrationTests -- remote https://118.25.43.55:5077
@@ -318,6 +320,7 @@ dotnet run --project TransferAssistant.IntegrationTests -- remote https://118.25
 本次验证（2026-10-26）：
 
 - Server、Desktop 构建成功，0 警告/0 错误。
+- 单元测试 **37/37 PASS**（xUnit v3 in-process runner）。
 - 集成测试 **17/17 PASS**：健康/就绪、无密钥 401、文本原文、SSE、32 MiB 中继、v2 gzip 分块/状态/完成/去重、下载 `.partial` 续传、配额与 TTL 清理、超长文本/超大请求体 413、损坏房间恢复、局域网直连、校验失败保护、重启恢复。
 - HTTP/3 在本机以自签名证书 + `ENABLE_HTTP3=1` 启动，HTTP/1.1、HTTP/2、强制 HTTP/3 分别返回 200；`RelayClient` 以 `TRANSFER_HTTP3=1` 完成 v2 上传（5 MiB，服务器返回正确 SHA-256）。本机 `curl` 不带 HTTP/2/3 支持，所以协议协商用 .NET `HttpClient` 验证。
 - **未验证**：桌面端完整手工交互、Android 真机、Linux 图形会话、生产环境、反向代理下的 Range/分块行为。

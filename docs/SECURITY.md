@@ -195,13 +195,14 @@ flowchart TB
 - `ppt随记.txt:64` 声称“网页端不调用浏览器剪贴板 API”，但实际 `wwwroot/app.js` 优先调用 `navigator.clipboard.writeText`，仅在其不可用时回退旧式复制；页面提示已如实说明。产品报告待更新。
 - `README.md:14` 原“Android 列表可下拉刷新”与代码不符（只有刷新按钮）；已于 2026-10-26 修正。
 - `deploy/server-web/` 是过期网页副本，不是源码，也不应作为部署依据。
-- `README.md` 和 `ppt随记.txt` 尚未描述 v2 分块、续传、去重、配额/TTL、HTTP/3；以本文与测试为准。
+- `ppt随记.txt` 尚未描述 v2 分块、续传、去重、配额/TTL、HTTP/3；`README.md` 已同步当前 v2 行为。以本文与测试为准。
 
 ## 15. 验证记录与未验证项
 
 本次在本地（非生产）完成的验证（2026-10-26）：
 
 - 以 SDK 8.0.427 构建 Server、Desktop、Core 成功，0 警告/0 错误。
+- 单元测试 **37/37 PASS**（xUnit v3 in-process runner）。
 - 集成测试 **17/17 PASS**：健康/就绪、无密钥 401、文本原文、SSE、32 MiB 中继、v2 gzip 分块/状态/完成/去重、下载 `.partial` 续传、配额与 TTL 清理、超长文本/超大请求体 413、损坏房间恢复、局域网直连、校验失败保护、重启恢复。
 - 网页源码通过 `node --check`；源码检查确认无 `innerHTML`、安全上下文缺失时的禁用逻辑就位（未做浏览器实测）。
 - HTTP/3：自签名证书 + `ENABLE_HTTP3=1` 启动，HTTP/1.1 与 HTTP/2 返回 200，强制 HTTP/3 返回 200；`RelayClient` + `TRANSFER_HTTP3=1` 完成 5 MiB v2 上传并返回正确 SHA-256。本机 `curl` 不带 HTTP/2/3 支持，协议协商用 .NET `HttpClient` 验证。

@@ -1,7 +1,5 @@
 using System.Collections.ObjectModel;
-using System.ComponentModel;
 using System.Net;
-using System.Runtime.CompilerServices;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
@@ -9,6 +7,7 @@ using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using TransferAssistant.Core;
+using TransferAssistant.Services;
 
 namespace TransferAssistant.Views;
 
@@ -686,7 +685,7 @@ public partial class MainView : UserControl
         if (_client is not { } client) { SetStatus("请先连接"); return; }
         var epoch = _sessionEpoch;
         var row = new TransferRow(
-            new TransferItem(Guid.NewGuid(), "file", _deviceId, null, file.Name, 0, DateTimeOffset.UtcNow, "上传中", "中继"),
+            TransferFileService.CreatePendingFileItem(_deviceId, file.Name),
             file.Name,
             "准备上传…",
             "发送");
@@ -701,7 +700,8 @@ public partial class MainView : UserControl
         try
         {
             if (epoch != _sessionEpoch) return;
-            var path = await GetReadablePathAsync(file, row.TransferToken);
+            var path = await TransferFileService.GetReadablePathAsync(
+                file, TransferFileService.GetStagingDirectory(), row.TransferToken);
             row.UpdateDetail($"待上传 · {TransferProgress.FormatBytes(new FileInfo(path).Length)}");
             var token = row.TransferToken;
             if (_lan?.HasPeers == true)
@@ -770,9 +770,12 @@ public partial class MainView : UserControl
             if (picker is null) return;
             var selected = await picker.SaveFilePickerAsync(new FilePickerSaveOptions { SuggestedFileName = row.Item.FileName, Title = "接收文件" });
             if (selected is null) return;
-            var path = selected.TryGetLocalPath();
-            var temporaryPath = path is null ? Path.Combine(GetStagingDirectory(), Guid.NewGuid().ToString("N")) : null;
-            path ??= temporaryPath!;
+            var target = TransferFileService.CreateDownloadTarget(
+                selected.TryGetLocalPath(),
+                TransferFileService.GetStagingDirectory(),
+                row.Item.Id);
+            var path = target.TargetPath;
+            var temporaryPath = target.TemporaryPath;
             if (!await TryEnterAsync(_fileGate, row.TransferToken)) return;
             row.Begin("正在接收");
             TrackTransfer(row);
@@ -809,12 +812,7 @@ public partial class MainView : UserControl
             {
                 UntrackTransfer(row);
                 _fileGate.Release();
-                if (temporaryPath is not null && File.Exists(temporaryPath))
-                {
-                    try { File.Delete(temporaryPath); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                }
+                TransferFileService.DeleteQuietly(temporaryPath);
             }
         }
         finally
@@ -822,172 +820,4 @@ public partial class MainView : UserControl
             if (button is not null) button.IsEnabled = true;
         }
     }
-
-    private static string GetStagingDirectory()
-    {
-        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TransferAssistant", "staging");
-        Directory.CreateDirectory(directory);
-        return directory;
-    }
-
-    private static async Task<string> GetReadablePathAsync(IStorageFile file, CancellationToken cancellationToken)
-    {
-        if (file.TryGetLocalPath() is { } path) return path;
-        var directory = Path.Combine(GetStagingDirectory(), Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
-        var staged = Path.Combine(directory, Path.GetFileName(file.Name));
-        await using var input = await file.OpenReadAsync();
-        await using var output = File.Create(staged);
-        await input.CopyToAsync(output, cancellationToken);
-        return staged;
-    }
-}
-
-/// <summary>
-/// One row of the transfer list. Implements change notification so a running transfer can update
-/// its own progress bar without rebuilding the whole list.
-/// </summary>
-public sealed class TransferRow(TransferItem item, string title, string detail, string actionLabel) : INotifyPropertyChanged
-{
-    private readonly object _sync = new();
-    private long _lastBytes;
-    private DateTimeOffset _lastSample = DateTimeOffset.MinValue;
-    private double _bytesPerSecond;
-    private CancellationTokenSource? _transferStop;
-    private double _percent;
-    private string _progressText = "";
-    private string _detail = detail;
-    private string _errorText = "";
-    private bool _isBusy;
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    public TransferItem Item { get; private set; } = item;
-    public string Title { get; } = title;
-    public string ActionLabel { get; } = actionLabel;
-
-    public string Detail => _detail;
-    public double Percent => _percent;
-    public string ProgressText => _progressText;
-    public string ErrorText => _errorText;
-    public bool HasError => _errorText.Length > 0;
-    public bool IsBusy => _isBusy;
-
-    /// <summary>Cancellation token that a running transfer should honour.</summary>
-    public CancellationToken TransferToken
-    {
-        get
-        {
-            lock (_sync)
-            {
-                _transferStop ??= new CancellationTokenSource();
-                return _transferStop.Token;
-            }
-        }
-    }
-
-    public void Refresh(TransferItem updated)
-    {
-        if (updated.Id != Item.Id) return;
-        Item = updated;
-    }
-
-    public void UpdateDetail(string text) => Set(() => _detail, text, ref _detail, nameof(Detail));
-
-    public void UpdateProgressText(string text) => Set(() => _progressText, text, ref _progressText, nameof(ProgressText));
-
-    public void Begin(string text)
-    {
-        Set(() => _isBusy, true, ref _isBusy, nameof(IsBusy));
-        UpdateDetail(text);
-        Set(() => _errorText, "", ref _errorText, nameof(ErrorText));
-        OnPropertyChanged(nameof(HasError));
-        UpdateProgressText("");
-        Set(() => _percent, 0, ref _percent, nameof(Percent));
-    }
-
-    public void Complete(string text)
-    {
-        Set(() => _percent, 1, ref _percent, nameof(Percent));
-        UpdateProgressText(text);
-        UpdateDetail(text);
-        Set(() => _isBusy, false, ref _isBusy, nameof(IsBusy));
-    }
-
-    public void Fail(string message)
-    {
-        Set(() => _errorText, message, ref _errorText, nameof(ErrorText));
-        OnPropertyChanged(nameof(HasError));
-        UpdateProgressText("");
-        UpdateDetail("失败 · 可重试");
-        Set(() => _isBusy, false, ref _isBusy, nameof(IsBusy));
-    }
-
-    /// <summary>Releases the per-row cancellation source once a transfer attempt finished.</summary>
-    public void EndTransfer()
-    {
-        lock (_sync)
-        {
-            if (_transferStop is { } stop)
-            {
-                _transferStop = null;
-                try { stop.Dispose(); } catch (ObjectDisposedException) { }
-            }
-        }
-        _lastSample = DateTimeOffset.MinValue;
-        _bytesPerSecond = 0;
-    }
-
-    public void Report(TransferProgress progress)
-    {
-        if (!_isBusy) return;
-        var now = DateTimeOffset.UtcNow;
-        double speed;
-        lock (_sync)
-        {
-            if (_lastSample != DateTimeOffset.MinValue && progress.Transferred > _lastBytes)
-            {
-                var elapsed = (now - _lastSample).TotalSeconds;
-                if (elapsed > 0.2)
-                {
-                    var sample = (progress.Transferred - _lastBytes) / elapsed;
-                    // Smooth the instantaneous speed so the label does not flicker.
-                    _bytesPerSecond = _bytesPerSecond <= 0 ? sample : _bytesPerSecond * 0.6 + sample * 0.4;
-                    _lastSample = now;
-                    _lastBytes = progress.Transferred;
-                }
-            }
-            else
-            {
-                _lastSample = now;
-                _lastBytes = progress.Transferred;
-            }
-            speed = _bytesPerSecond;
-        }
-
-        Set(() => _percent, progress.Fraction, ref _percent, nameof(Percent));
-        var parts = new List<string>();
-        if (progress.Total > 0)
-        {
-            parts.Add($"{progress.Fraction:P0}");
-            parts.Add(progress.FormatTransferred());
-            if (!progress.Legacy && progress.Total > TransferProgress.DefaultChunkSize)
-                parts.Add(progress.FormatChunks(TransferProgress.DefaultChunkSize));
-        }
-        if (speed > 0) parts.Add(TransferProgress.FormatSpeed(speed));
-        if (progress.Total > 0 && speed > 0)
-            parts.Add(TransferProgress.FormatRemaining(progress.Total - progress.Transferred, speed));
-        if (progress.HasResume) parts.Add($"已续传 {progress.Resumed} 字节起（{progress.ResumeFraction:P0}）");
-        UpdateProgressText(string.Join(" · ", parts));
-    }
-
-    private void Set<T>(Func<T> read, T value, ref T field, string name)
-    {
-        if (EqualityComparer<T>.Default.Equals(read(), value)) return;
-        field = value;
-        OnPropertyChanged(name);
-    }
-
-    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
