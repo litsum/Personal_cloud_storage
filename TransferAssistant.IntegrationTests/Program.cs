@@ -34,7 +34,7 @@ try
     await Status(await stranger.PostAsJsonAsync("api/folders", new { name = "unauthorized" }), 401);
     await Status(await stranger.PostAsJsonAsync("api/items/move", new { }), 401);
     await Status(await client.PostAsJsonAsync("api/login", new { password = password.Trim() }), 401);
-    var session = await Login(client, password);
+    var session = await RememberLogin(client, password);
     client.DefaultRequestHeaders.Remove("X-Drive");
     await Status(await client.PostAsJsonAsync("api/text", new { text = "form" }), 403);
     await Status(await client.PostAsJsonAsync("api/folders", new { name = "form" }), 403);
@@ -42,7 +42,32 @@ try
     Console.WriteLine("PASS assets, probes, protected endpoints, password and request checks");
 
     using var receiver = Browser(url);
-    await Login(receiver, password);
+    using var temporary = await receiver.PostAsJsonAsync("api/login", new { password });
+    Check(!temporary.Headers.Contains("Set-Cookie"), "default login wrote a cookie");
+    var token = (await Json(temporary)).GetProperty("token").GetString()!;
+    Check(token.Length == 64, "temporary session");
+    await Status(await receiver.GetAsync("api/items"), 401);
+    receiver.DefaultRequestHeaders.Authorization = new("Bearer", token);
+    using (var wrongMode = Browser(url))
+    {
+        wrongMode.DefaultRequestHeaders.Add("Cookie", "drive_session=" + token);
+        await Status(await wrongMode.GetAsync("api/items"), 401);
+        wrongMode.DefaultRequestHeaders.Authorization = new("Bearer", session.Split('=')[1]);
+        await Status(await wrongMode.GetAsync("api/items"), 401);
+    }
+    using (var switched = Browser(url))
+    {
+        var old = await RememberLogin(switched, password);
+        using var replacementLogin = await switched.PostAsJsonAsync("api/login", new { password, remember = false });
+        Check(ClearsCookie(replacementLogin), "old cookie retained");
+        var newToken = (await Json(replacementLogin)).GetProperty("token").GetString();
+        switched.DefaultRequestHeaders.Add("Cookie", old);
+        await Status(await switched.GetAsync("api/items"), 401);
+        switched.DefaultRequestHeaders.Authorization = new("Bearer", newToken);
+        await Status(await switched.GetAsync("api/items"), 200);
+        await Status(await switched.PostAsync("api/logout", null), 204);
+    }
+    Console.WriteLine("PASS opt-in cookies, temporary login, credential isolation and cookie removal");
     using var subscription = await receiver.GetStreamAsync("api/events");
     using var feed = new StreamReader(subscription);
     Check(await Line() == "data: ready" && await Line() == "", "SSE ready");
@@ -69,6 +94,19 @@ try
     Check(partial.StatusCode == HttpStatusCode.PartialContent &&
           (await partial.Content.ReadAsByteArrayAsync()).SequenceEqual(bytes[235..264]), "range download");
     await Status(await stranger.GetAsync(link), 401);
+    await Status(await stranger.PostAsync(link + "/ticket", null), 401);
+    var fileUrl = (await Json(await receiver.PostAsync(link + "/ticket", null))).GetProperty("url").GetString()!;
+    Check(!fileUrl.Contains(token), "session in download URL");
+    var query = fileUrl[fileUrl.IndexOf('?')..];
+    using var nativeRequest = new HttpRequestMessage(HttpMethod.Get, fileUrl);
+    nativeRequest.Headers.Range = new(235, 263);
+    using var native = await stranger.SendAsync(nativeRequest);
+    Check(native.StatusCode == HttpStatusCode.PartialContent &&
+          (await native.Content.ReadAsByteArrayAsync()).SequenceEqual(bytes[235..264]), "ticket range download");
+    await Status(await stranger.GetAsync("api/items" + query), 401);
+    await Status(await stranger.GetAsync("api/files/" + Guid.NewGuid() + query), 401);
+    await Status(await stranger.GetAsync(link + "/preview" + query), 401);
+    await Status(await stranger.PatchAsJsonAsync(fileUrl, new { name = "denied" }), 401);
     await Status(await stranger.DeleteAsync("api/items/" + fileId), 401);
     await Status(await client.GetAsync(link + "/preview"), 415);
     await Status(await client.PatchAsJsonAsync(link, new { name = "../file" }), 400);
@@ -142,11 +180,18 @@ try
     good.Headers.Add("X-Chunk-Sha256", Hash(chunk));
     await Status(await client.PutAsync(uploadPath + "/chunks/0", good), 200);
     await Status(await stranger.GetAsync(uploadPath), 401);
-    await Status(await client.PostAsync("api/logout", null), 204);
+    using var rememberedLogout = await client.PostAsync("api/logout", null);
+    Check(ClearsCookie(rememberedLogout), "logout retained cookie");
+    await Status(rememberedLogout, 204);
     stranger.DefaultRequestHeaders.Add("Cookie", session);
     await Status(await stranger.GetAsync(link), 401);
     await Status(await client.GetAsync("api/items"), 401);
-    var otherSession = await Login(receiver, password);
+    using var logout = await receiver.PostAsync("api/logout", null);
+    Check(logout.StatusCode == HttpStatusCode.NoContent && !logout.Headers.Contains("Set-Cookie"), "temporary logout");
+    await Status(await receiver.GetAsync("api/items"), 401);
+    await Status(await stranger.GetAsync(fileUrl), 401);
+    receiver.DefaultRequestHeaders.Authorization = null;
+    var otherSession = await RememberLogin(receiver, password);
     Console.WriteLine("PASS gzip, bad checksum, incomplete upload and revoked login");
 
     Stop();
@@ -160,7 +205,7 @@ try
     restored.DefaultRequestHeaders.Add("Cookie", otherSession);
     await Status(await restored.GetAsync(link), 401);
     restored.DefaultRequestHeaders.Remove("Cookie");
-    await Login(restored, password);
+    await RememberLogin(restored, password);
     Check(await restored.GetStringAsync("api/text/" + textId) == original, "text persistence");
     using var download = await restored.GetAsync(link);
     Check(download.Content.Headers.ContentDisposition?.FileNameStar == "新名字.bin", "rename persistence");
@@ -208,7 +253,7 @@ try
     Check(reset.ExitCode == 0, "reset command");
     using var changed = await Start(null, defaultQuota: true);
     await Status(await changed.PostAsJsonAsync("api/login", new { password }), 401);
-    await Login(changed, replacement);
+    await RememberLogin(changed, replacement);
     Check((await Json(await changed.GetAsync("api/items"))).GetProperty("quotaBytes").GetInt64() == 10L * 1024 * 1024 * 1024,
         "default quota");
     Check((await Json(await changed.GetAsync("api/items"))).GetProperty("items").GetArrayLength() == 202, "password change lost files");
@@ -275,12 +320,20 @@ static HttpClient Browser(Uri url)
     return client;
 }
 
-static async Task<string> Login(HttpClient client, string password)
+static bool ClearsCookie(HttpResponseMessage response)
 {
-    using var response = await client.PostAsJsonAsync("api/login", new { password });
-    response.EnsureSuccessStatusCode();
+    var cookie = response.Headers.GetValues("Set-Cookie").Single().ToLowerInvariant();
+    return cookie.StartsWith("drive_session=;") && cookie.Contains("01 jan 1970") &&
+        (!cookie.Contains("max-age=") || cookie.Contains("max-age=0"));
+}
+
+static async Task<string> RememberLogin(HttpClient client, string password)
+{
+    using var response = await client.PostAsJsonAsync("api/login", new { password, remember = true });
+    Check(response.StatusCode == HttpStatusCode.NoContent, "cookie login");
     var cookie = response.Headers.GetValues("Set-Cookie").Single();
     Check(cookie.Contains("httponly", StringComparison.OrdinalIgnoreCase) &&
+        cookie.Contains("max-age=86400", StringComparison.OrdinalIgnoreCase) &&
         cookie.Contains("samesite=strict", StringComparison.OrdinalIgnoreCase), "cookie attributes");
     return cookie.Split(';')[0];
 }
@@ -305,6 +358,10 @@ static async Task Status(HttpResponseMessage response, int expected)
     using (response)
     {
         if ((int)response.StatusCode != expected)
-            throw new Exception($"{response.RequestMessage?.RequestUri}: expected {expected}, got {response.StatusCode} {await response.Content.ReadAsStringAsync()}");
+        {
+            var path = response.RequestMessage?.RequestUri?.AbsolutePath;
+            var error = response.IsSuccessStatusCode ? "" : await response.Content.ReadAsStringAsync();
+            throw new Exception($"{path}: expected {expected}, got {response.StatusCode} {error}");
+        }
     }
 }

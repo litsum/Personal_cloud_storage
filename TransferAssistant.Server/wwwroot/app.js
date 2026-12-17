@@ -83,7 +83,8 @@ function stamp(iso, short = false) {
   if (short) return day;
   return d.getFullYear() + '-' + day + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
-let toastTimer, refreshTimer, events, drive, version = 0, category = 'all', grid = false;
+let toastTimer, refreshTimer, reconnectTimer, events, drive, version = 0, category = 'all', grid = false;
+let token = null;
 let folderId = null, visible = [], jobs = [];
 const selected = new Set(), expanded = new Set(), fullTexts = new Map();
 try { grid = localStorage.getItem('drive-view') === 'grid'; } catch {}
@@ -98,8 +99,13 @@ function failure(status, body) {
   if (body?.error) return body.error;
   return ({401:'请重新登录。',404:'内容已被删除。',413:'内容超过上传限制。',507:'存储空间不足。'})[status] || '操作失败，请稍后重试。';
 }
-async function request(path, method = 'GET', data) {
+function apiHeaders() {
   const headers = {'X-Drive':'1'};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  return headers;
+}
+async function request(path, method = 'GET', data) {
+  const headers = apiHeaders();
   if (data) headers['Content-Type'] = 'application/json';
   let response;
   try {
@@ -117,15 +123,19 @@ async function request(path, method = 'GET', data) {
 function signOut(message = '') {
   if (drive) history.replaceState(null,'');
   version++;
-  events?.close();
+  token = null;
+  events?.abort();
   events = null;
   drive = null;
   clearTimeout(refreshTimer);
+  clearTimeout(reconnectTimer);
+  thumbnails.disconnect();
   for (const job of jobs) job.xhr?.abort();
   jobs = [];
   $('queue').hidden = $('workspace').hidden = $('toast').hidden = $('drop').hidden = true;
   $('login').hidden = false;
   $('login-error').textContent = message;
+  $('remember').checked = false;
   $('password').type = 'password';
   $('reveal').replaceChildren(icon('eye'));
   $('reveal').setAttribute('aria-label','显示密码');
@@ -147,13 +157,21 @@ function sync(online) {
   $('sync').classList.toggle('offline', !online);
   $('sync').lastElementChild.textContent = online ? '已同步' : '连接中断';
 }
-function subscribe() {
-  events = new EventSource('/api/events');
-  events.onmessage = scheduleRefresh;
-  events.onerror = () => {
-    sync(false);
-    if (events?.readyState === EventSource.CLOSED) refresh();
-  };
+async function subscribe() {
+  const controller = events = new AbortController();
+  try {
+    const response = await fetch('/api/events', {headers:apiHeaders(),signal:controller.signal});
+    if (controller.signal.aborted) return;
+    if (response.status === 401) return signOut('登录已过期，请重新登录。');
+    if (response.ok) {
+      // Both ready and changed are invalidations. Coalesce bursts just like manual refreshes.
+      const reader = response.body.getReader();
+      while (!(await reader.read()).done) scheduleRefresh();
+    }
+  } catch {}
+  if (controller.signal.aborted) return;
+  sync(false);
+  reconnectTimer = setTimeout(subscribe, 3000);
 }
 function scheduleRefresh() {
   clearTimeout(refreshTimer);
@@ -176,7 +194,7 @@ async function refresh() {
     for (const id of fullTexts.keys()) if (!ids.has(id)) fullTexts.delete(id);
     render();
     sync(true);
-    if (!events || events.readyState === EventSource.CLOSED) subscribe();
+    if (!events) subscribe();
   } catch (error) {
     if (current !== version) return;
     if (!drive) signOut(error.message);
@@ -186,14 +204,16 @@ async function refresh() {
 $('login-form').onsubmit = async event => {
   event.preventDefault();
   $('enter').disabled = true;
+  $('remember').disabled = true;
   $('login-error').textContent = '';
   try {
-    await request('login','POST',{password:$('password').value});
+    const result = await request('login','POST',{password:$('password').value,remember:$('remember').checked});
+    token = result?.token ?? null;
     $('password').value = '';
     $('password').type = 'password';
     await refresh();
   } catch (e) { $('login-error').textContent = e.message; $('password').select(); }
-  finally { $('enter').disabled = false; }
+  finally { $('enter').disabled = $('remember').disabled = false; }
 };
 $('reveal').onclick = () => {
   const reveal = $('password').type === 'password';
@@ -207,6 +227,11 @@ $('logout').onclick = async () => {
 };
 $('refresh').onclick = refresh;
 document.addEventListener('visibilitychange', () => { if (!document.hidden && drive) refresh(); });
+window.addEventListener('pagehide', () => {
+  if (!token) return;
+  fetch('/api/logout', {method:'POST',headers:apiHeaders(),keepalive:true}).catch(() => {});
+  signOut();
+});
 window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
 
 function restoreLocation() {
@@ -331,6 +356,7 @@ function render() {
     $('empty-action').onclick = () => query ? navigate(category,folderId) : $('picker').click();
   }
   $('items').classList.toggle('grid',grid && !text);
+  thumbnails.disconnect();
   $('items').replaceChildren(...visible.map(item => text ? textRow(item) : fileRow(item)));
   updateSelection();
   document.querySelectorAll('.text-card pre').forEach(pre => {
@@ -379,6 +405,32 @@ function fileArt(item) {
   else art.append(element('b','',item.ext.toUpperCase().slice(0,4)));
   return art;
 }
+async function fileUrl(id, preview = false) {
+  const path = 'files/' + id;
+  if (!token) return '/api/' + path + (preview ? '/preview' : '');
+  return (await request(path + '/ticket?preview=' + preview,'POST')).url;
+}
+function bindDownload(link,item) {
+  link.href = '/api/files/' + item.id;
+  link.download = item.fileName;
+  link.onclick = token ? async event => {
+    event.preventDefault();
+    try {
+      const download = element('a');
+      download.href = await fileUrl(item.id);
+      download.download = item.fileName;
+      if (drive) download.click();
+    } catch (error) { if (drive) toast(error.message); }
+  } : null;
+}
+// Request short-lived preview links only as thumbnails enter the viewport.
+const thumbnails = new IntersectionObserver(entries => {
+  for (const {target:img,isIntersecting} of entries) {
+    if (!isIntersecting || !img.isConnected) continue;
+    thumbnails.unobserve(img);
+    fileUrl(img.dataset.id,true).then(url => { if (img.isConnected) img.src = url; }).catch(img.onerror);
+  }
+});
 function fileRow(item) {
   const folder = item.kind === 'folder';
   const row = element('article',grid ? 'file-card':'file-row');
@@ -393,17 +445,17 @@ function fileRow(item) {
     const img = element('img','thumb');
     img.alt = item.fileName;
     img.loading = 'lazy';
-    img.src = '/api/files/' + item.id + '/preview';
+    img.dataset.id = item.id;
     img.onerror = () => img.replaceWith(fileArt(item));
     img.onclick = () => preview(item);
     main.append(img);
+    thumbnails.observe(img);
   } else main.append(fileArt(item));
   main.append(label);
   const actions = element('div','actions');
   if (!folder) {
     const link = element('a','icon');
-    link.href = '/api/files/' + item.id;
-    link.download = item.fileName;
+    bindDownload(link,item);
     link.title = '下载';
     link.setAttribute('aria-label','下载');
     link.append(icon('download'));
@@ -415,17 +467,19 @@ function fileRow(item) {
   row.append(actions);
   return row;
 }
-function preview(item) {
+async function preview(item) {
   const media = element({image:'img',audio:'audio',video:'video'}[item.category]);
   media.controls = true;
   media.alt = item.fileName;
-  media.src = '/api/files/' + item.id + '/preview';
   media.onerror = () => media.replaceWith(element('p','','无法预览此文件，请下载后查看。'));
   $('preview-title').textContent = item.fileName;
-  $('preview-download').href = '/api/files/' + item.id;
-  $('preview-download').download = item.fileName;
+  bindDownload($('preview-download'),item);
   $('media').replaceChildren(media);
   $('preview').showModal();
+  try {
+    const url = await fileUrl(item.id,true);
+    if (media.isConnected) media.src = url;
+  } catch { media.onerror(); }
 }
 $('close-preview').onclick = () => $('preview').close();
 $('preview').onclose = () => $('media').replaceChildren();
@@ -617,7 +671,7 @@ function sendFile(job) {
   const query = new URLSearchParams({name:file.name});
   if (job.parentId) query.set('parentId',job.parentId);
   xhr.open('POST','/api/files?' + query);
-  xhr.setRequestHeader('X-Drive','1');
+  for (const [name,value] of Object.entries(apiHeaders())) xhr.setRequestHeader(name,value);
   xhr.responseType = 'json';
   xhr.upload.onprogress = e => {
     bar.value = e.loaded;

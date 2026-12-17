@@ -19,7 +19,7 @@
 
 | 方法及路径 | 用途 |
 | --- | --- |
-| POST /api/login | 提交 password 字段，成功时下发 24 小时会话 Cookie |
+| POST /api/login | 提交 password 和可选布尔值 remember。默认返回 JSON 字段 token，后续请求使用 Authorization: Bearer。仅当 remember 为 true 时返回 204 并下发 24 小时会话 Cookie |
 | POST /api/logout | 撤销当前会话，关闭其订阅 |
 | GET /api/items | 返回 items、usedBytes、quotaBytes、maxFileBytes |
 | GET /api/events | SSE 就绪与变化信号。网页合并短时间连续通知后刷新列表 |
@@ -29,6 +29,7 @@
 | POST /api/files?name=...&parentId=... | 接收原始文件字节，需要 Content-Length，文件名使用 URL 编码，parentId 可省略 |
 | GET /api/files/{id} | 附件下载，支持 Range |
 | GET /api/files/{id}/preview | 限定为白名单图像、音频和视频格式 |
+| POST /api/files/{id}/ticket | 已登录时获取仅可用于该文件下载的临时 url，指定 preview=true 则仅可预览。支持 Range，闲置 5 分钟或会话结束即失效 |
 | PATCH /api/files/{id} | 提交 name 字段，仅更改显示名称 |
 | POST /api/text | 提交 text 字段，原文以 UTF-8 保存 |
 | GET /api/text/{id} | 读取完整纯文本 |
@@ -38,6 +39,8 @@
 | GET 或 DELETE /api/v2/uploads/{id} | 查询或取消上传会话 |
 | PUT /api/v2/uploads/{id}/chunks/{index} | 写入 4 MiB 分块，可选 gzip 和 X-Chunk-Sha256 |
 | POST /api/v2/uploads/{id}/complete | 合并、校验整文件，成功后提交索引 |
+
+网页默认只在当前页面内存中持有会话，使用 fetch 读取事件流。浏览器原生下载和媒体预览无法自定义认证头，此时由页面按需申请限于单个 GET 路径的票据，URL 不包含会话标识。勾选“记住密码”时，浏览器直接使用 Cookie 访问资源。
 
 网页通过 XMLHttpRequest 直接发送 File 对象，最多并行两个任务。排队中与传输中均可取消，失败可重试，已完成的任务可移除。网页重试重新上传整个文件。分块会话的恢复、去重和压缩由单独的 v2 API 提供，与网页使用同一套认证。
 

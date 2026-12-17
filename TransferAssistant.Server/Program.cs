@@ -71,7 +71,7 @@ builder.Services.AddRateLimiter(options =>
 });
 
 var app = builder.Build();
-var sessions = new Sessions();
+using var sessions = new Sessions();
 var drive = new DriveStore(storage, quota);
 var uploads = new UploadManager(storage, maximumFileBytes, quota, freeSpace, ttl, app.Logger);
 using var loginSlots = new SemaphoreSlim(3);
@@ -145,7 +145,8 @@ app.Use(async (context, next) =>
         return;
     }
 
-    if (route.Private && !sessions.Authenticate(context, out _))
+    if (route.Private && !sessions.Authenticate(context, out _) &&
+        !(route.FileRead && sessions.CanReadFile(request)))
     {
         await Error(401, "请重新登录。").ExecuteAsync(context);
         return;
@@ -175,8 +176,7 @@ api.MapPost("/login", async (HttpContext context) =>
     try
     {
         if (!password.Verify(body.Password)) return Error(401, "密码错误，请重新输入。");
-        sessions.Login(context);
-        return Results.NoContent();
+        return sessions.Login(context, body.Remember);
     }
     finally { loginSlots.Release(); }
 }).WithMetadata(new DriveRoute(4096, Private: false)).RequireRateLimiting("login");
@@ -233,8 +233,11 @@ api.MapPost("/files", async (HttpContext context, Guid? parentId) =>
     return Results.Ok(await uploads.StoreAsync(drive, context.Request.Body, size,
         Sender(context), name, null, context.RequestAborted, parentId));
 }).WithMetadata(new DriveRoute(maximumFileBytes));
-api.MapGet("/files/{id:guid}", (Guid id) => drive.Read(id, "file"));
-api.MapGet("/files/{id:guid}/preview", (Guid id) => drive.Read(id, "file", preview: true));
+api.MapPost("/files/{id:guid}/ticket", (HttpContext context, Guid id, bool? preview) =>
+    sessions.FileTicket(context, id, preview == true));
+api.MapGet("/files/{id:guid}", (Guid id) => drive.Read(id, "file")).WithMetadata(new DriveRoute(FileRead: true));
+api.MapGet("/files/{id:guid}/preview", (Guid id) => drive.Read(id, "file", preview: true))
+    .WithMetadata(new DriveRoute(FileRead: true));
 
 api.MapGet("/v2/capabilities", () => new ServerCapabilities(
     2, true, true, true, http3, maximumFileBytes, UploadManager.ChunkSize, quota));
@@ -280,8 +283,8 @@ static async Task<T> Json<T>(HttpContext context) where T : class
     return await context.Request.ReadFromJsonAsync<T>(context.RequestAborted) ?? throw new JsonException();
 }
 
-internal sealed record DriveRoute(long Limit = 8192, bool Private = true);
-internal sealed record LoginRequest(string Password);
+internal sealed record DriveRoute(long Limit = 8192, bool Private = true, bool FileRead = false);
+internal sealed record LoginRequest(string Password, bool Remember = false);
 internal sealed record TextRequest(string Text);
 internal sealed record RenameRequest(string Name);
 internal sealed record CreateFolderRequest(string Name, Guid? ParentId);

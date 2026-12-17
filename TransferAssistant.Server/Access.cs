@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Primitives;
 
 namespace TransferAssistant.Server;
 
@@ -75,37 +77,52 @@ internal sealed record PasswordFile(byte[] Salt, int Iterations, byte[] Hash)
     }
 }
 
-internal sealed class Sessions
+internal sealed class Sessions : IDisposable
 {
     private const string Cookie = "drive_session";
     private static readonly TimeSpan Lifetime = TimeSpan.FromHours(24);
-    private readonly Dictionary<string, CancellationTokenSource> _sessions = new();
+    private readonly Dictionary<(bool Remember, string Id), CancellationTokenSource> _sessions = new();
+    private readonly MemoryCache _fileTickets = new(new MemoryCacheOptions { SizeLimit = 4096 });
 
-    public void Login(HttpContext context)
+    public IResult Login(HttpContext context, bool remember)
     {
         var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         lock (_sessions)
         {
             Prune();
-            Revoke(context);
+            if (context.Request.Cookies[Cookie] is { } oldId) Remove((true, oldId));
             if (_sessions.Count >= 64) Remove(_sessions.Keys.First());
-            _sessions.Add(id, new CancellationTokenSource(Lifetime));
+            _sessions.Add((remember, id), new CancellationTokenSource(Lifetime));
         }
-        context.Response.Cookies.Append(Cookie, id, Options(context));
+        if (!remember)
+        {
+            if (context.Request.Cookies.ContainsKey(Cookie)) context.Response.Cookies.Delete(Cookie, Options(context));
+            return Results.Ok(new { token = id });
+        }
+        context.Response.Cookies.Append(Cookie, id, Options(context, Lifetime));
+        return Results.NoContent();
     }
 
     public void Logout(HttpContext context)
     {
-        lock (_sessions) Revoke(context);
-        context.Response.Cookies.Delete(Cookie, Options(context));
+        var key = Credential(context.Request);
+        lock (_sessions) Remove(key);
+        if (key.Remember) context.Response.Cookies.Delete(Cookie, Options(context));
+    }
+
+    private static (bool Remember, string Id) Credential(HttpRequest request)
+    {
+        if (!request.Headers.ContainsKey("Authorization")) return (true, request.Cookies[Cookie] ?? "");
+        var header = request.Headers.Authorization.ToString();
+        return (false, header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header[7..] : "");
     }
 
     public bool Authenticate(HttpContext context, out CancellationToken expiry)
     {
+        var key = Credential(context.Request);
         lock (_sessions)
         {
-            var id = context.Request.Cookies[Cookie];
-            if (id is not null && _sessions.TryGetValue(id, out var session) && !session.IsCancellationRequested)
+            if (_sessions.TryGetValue(key, out var session) && !session.IsCancellationRequested)
             {
                 expiry = session.Token;
                 return true;
@@ -115,10 +132,28 @@ internal sealed class Sessions
         return false;
     }
 
-    private static CookieOptions Options(HttpContext context) => new()
+    // Native downloads and media Range requests cannot attach an Authorization header.
+    // Only grant GET access to this exact resource, never put a session ID in the URL.
+    public IResult FileTicket(HttpContext context, Guid id, bool preview)
+    {
+        if (!Authenticate(context, out var expiry)) return Results.Unauthorized();
+        var path = $"/api/files/{id}" + (preview ? "/preview" : "");
+        var ticket = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var options = new MemoryCacheEntryOptions().SetSize(1)
+            .SetSlidingExpiration(TimeSpan.FromMinutes(5))
+            .AddExpirationToken(new CancellationChangeToken(expiry));
+        _fileTickets.Set((path, ticket), expiry, options);
+        return Results.Ok(new { url = $"{path}?ticket={ticket}" });
+    }
+
+    public bool CanReadFile(HttpRequest request) =>
+        HttpMethods.IsGet(request.Method) && request.Query["ticket"].ToString() is { Length: 64 } ticket &&
+        _fileTickets.TryGetValue((request.Path.Value, ticket), out CancellationToken expiry) && !expiry.IsCancellationRequested;
+
+    private static CookieOptions Options(HttpContext context, TimeSpan? maxAge = null) => new()
     {
         HttpOnly = true, SameSite = SameSiteMode.Strict, Secure = context.Request.IsHttps,
-        Path = "/", MaxAge = Lifetime
+        Path = "/", MaxAge = maxAge
     };
 
     private void Prune()
@@ -127,15 +162,16 @@ internal sealed class Sessions
             Remove(id);
     }
 
-    private void Revoke(HttpContext context)
-    {
-        if (context.Request.Cookies[Cookie] is { } id) Remove(id);
-    }
-
-    private void Remove(string id)
+    private void Remove((bool Remember, string Id) id)
     {
         if (!_sessions.Remove(id, out var session)) return;
         session.Cancel();
         session.Dispose();
+    }
+
+    public void Dispose()
+    {
+        foreach (var session in _sessions.Values) session.Dispose();
+        _fileTickets.Dispose();
     }
 }
