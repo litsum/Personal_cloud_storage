@@ -6,6 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\TransferAssistant.Core\TransferAssistant.Core.csproj" />
+    <ProjectReference Include="..\TransferAssistant.Server\TransferAssistant.Server.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

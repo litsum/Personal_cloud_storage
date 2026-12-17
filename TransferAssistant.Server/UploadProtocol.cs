@@ -1,8 +1,9 @@
-namespace TransferAssistant.Core;
+namespace TransferAssistant.Server;
 
 // Wire models for the resumable upload protocol. All sizes are bytes and all hashes are
 // uppercase or lowercase SHA-256 hex; the server compares hashes case-insensitively.
-public sealed record UploadInitRequest(string FileName, long Size, string Sha256, string? Sender = null);
+public sealed record UploadInitRequest(string FileName, long Size, string Sha256, string? Sender = null,
+    Guid? ParentId = null);
 
 public sealed record UploadSessionInfo(
     Guid UploadId,
@@ -15,7 +16,8 @@ public sealed record UploadSessionInfo(
     int[] UploadedChunks,
     DateTimeOffset ExpiresAt,
     bool Deduplicated = false,
-    TransferItem? Item = null);
+    TransferItem? Item = null,
+    Guid? ParentId = null);
 
 public sealed record UploadChunkResult(int Index, long Length, string Sha256, bool AlreadyPresent);
 

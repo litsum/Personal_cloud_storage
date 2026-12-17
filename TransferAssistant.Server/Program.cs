@@ -1,570 +1,288 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Reflection;
-using System.Security.Cryptography;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Channels;
-using Microsoft.AspNetCore.Diagnostics;
-using Microsoft.AspNetCore.Http.Json;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
-using TransferAssistant.Core;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.RateLimiting;
+using HttpProtocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols;
 using TransferAssistant.Server;
 
-const int MaximumTextLength = 1_000_000;
-
-// The server may be launched from any working directory (for example as a child process
-// from the repository root), so resolve content and web root from the application directory.
 var serverRoot = AppContext.BaseDirectory;
-var webRoot = Path.Combine(serverRoot, "wwwroot");
+var reset = args.Contains("--set-password");
+var lan = args.Contains("--lan");
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
-    Args = args,
+    Args = args.Where(a => a is not ("--set-password" or "--lan")).ToArray(),
     ContentRootPath = serverRoot
 });
+var config = builder.Configuration;
+var storage = Path.GetFullPath(Path.Combine(config["STORAGE_DIR"] ?? Path.Combine(serverRoot, "storage"), "drive"));
+Directory.CreateDirectory(storage);
+// A single writer owns the index and credentials, including during a password reset.
+using var instance = new FileStream(Path.Combine(storage, ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+var password = PasswordFile.Open(storage, reset);
+if (reset) return;
 
-var maximumFileBytes = builder.Configuration.GetValue("MAX_FILE_BYTES", 2_147_483_648L);
-var roomQuotaBytes = builder.Configuration.GetValue("ROOM_QUOTA_BYTES", 20L * 1024 * 1024 * 1024);
-var minimumFreeBytes = builder.Configuration.GetValue("MIN_FREE_BYTES", 1L * 1024 * 1024 * 1024);
-var uploadTtl = TimeSpan.FromSeconds(Math.Max(5, builder.Configuration.GetValue("UPLOAD_TTL_SECONDS", 86_400)));
-var cleanupInterval = TimeSpan.FromSeconds(Math.Max(5, builder.Configuration.GetValue("CLEANUP_INTERVAL_SECONDS", 300)));
-var http3Setting = builder.Configuration["ENABLE_HTTP3"];
-var enableHttp3 = string.Equals(http3Setting, "1", StringComparison.OrdinalIgnoreCase) ||
-                  string.Equals(http3Setting, "true", StringComparison.OrdinalIgnoreCase) ||
-                  string.Equals(http3Setting, "yes", StringComparison.OrdinalIgnoreCase);
-var certificatePath = builder.Configuration["TLS_CERT_PATH"];
-// HTTP/3 is opt-in: it requires TLS, a QUIC-capable platform and a UDP path. Keeping it
-// explicit avoids taking an otherwise healthy HTTP/1.1+2 deployment down on a host without
-// MsQuic support.
-var http3Active = enableHttp3 && certificatePath is { Length: > 0 };
-
-// The default host registers the Windows EventLog provider, which crashes startup when the
-// current account cannot open the ".NET Runtime" source. Register console logging only; log
-// levels remain configurable through Logging__LogLevel__* and Logging__Console__*.
+var maximumFileBytes = config.GetValue("MAX_FILE_BYTES", 2_147_483_648L);
+var quota = config.GetValue("ROOM_QUOTA_BYTES", 10L * 1024 * 1024 * 1024);
+var freeSpace = config.GetValue("MIN_FREE_BYTES", 1L * 1024 * 1024 * 1024);
+if (maximumFileBytes <= 0 || quota <= 0 || freeSpace < 0)
+    throw new InvalidOperationException("请检查文件大小、容量和预留空间设置。");
+var ttl = TimeSpan.FromSeconds(Math.Max(5, config.GetValue("UPLOAD_TTL_SECONDS", 86400)));
+var cleanup = TimeSpan.FromSeconds(Math.Max(5, config.GetValue("CLEANUP_INTERVAL_SECONDS", 300)));
+var certificate = config["TLS_CERT_PATH"];
+var http3 = !string.IsNullOrEmpty(certificate) && config["ENABLE_HTTP3"]?.ToLowerInvariant() is "1" or "true" or "yes";
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
-
-builder.WebHost.ConfigureKestrel(options =>
+builder.WebHost.ConfigureKestrel(server =>
 {
-    // Kestrel's default MaxRequestBodySize is 30,000,000 bytes and would reject valid relay
-    // uploads between 30 MB and the configured relay limit before the handler can see them.
-    options.Limits.MaxRequestBodySize = maximumFileBytes;
-    if (certificatePath is { Length: > 0 })
+    server.Limits.MaxRequestBodySize = maximumFileBytes;
+    if (!string.IsNullOrEmpty(certificate))
     {
-        options.ListenAnyIP(5077, endpoint =>
+        server.ListenAnyIP(5077, endpoint =>
         {
-            endpoint.UseHttps(certificatePath);
-            if (http3Active) endpoint.Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+            endpoint.UseHttps(certificate, config["TLS_CERT_PASSWORD"]);
+            if (http3) endpoint.Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
         });
     }
 });
-if (certificatePath is not { Length: > 0 })
-    builder.WebHost.UseUrls(builder.Configuration["LISTEN_URL"] ?? "http://127.0.0.1:5077");
+if (string.IsNullOrEmpty(certificate))
+{
+    var urls = config["LISTEN_URL"]?.Split(';', StringSplitOptions.RemoveEmptyEntries)
+        ?? (lan ? LanUrls() : ["http://127.0.0.1:5077"]);
+    builder.WebHost.UseUrls(urls);
+    if (lan && config["LISTEN_URL"] is null)
+    {
+        Console.WriteLine("本机访问 " + urls[0]);
+        foreach (var url in urls.Skip(1)) Console.WriteLine("同一局域网的设备可访问 " + url);
+        if (urls.Length == 1) Console.WriteLine("未检测到局域网 IPv4 地址，请连接网络后重新启动。");
+        Console.WriteLine("HTTP 仅适用于可信局域网。请保持此窗口打开，按 Ctrl+C 停止。");
+    }
+}
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = 429;
+    options.AddPolicy("login", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+});
 
 var app = builder.Build();
-var processStarted = Environment.TickCount64;
-var rooms = new ConcurrentDictionary<string, Room>();
-var storage = builder.Configuration["STORAGE_DIR"] ?? Path.Combine(serverRoot, "storage");
-Directory.CreateDirectory(storage);
-var uploads = new UploadManager(storage, maximumFileBytes, roomQuotaBytes, minimumFreeBytes, uploadTtl, app.Logger);
-var serviceName = "TransferAssistant.Server";
-var version = Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "unknown";
-
-// Unhandled errors become JSON without stack traces; request body limit violations keep 413.
-app.UseExceptionHandler(exceptionApp => exceptionApp.Run(async context =>
-{
-    var error = context.Features.Get<IExceptionHandlerFeature>()?.Error;
-    var status = error is Microsoft.AspNetCore.Http.BadHttpRequestException badRequest && badRequest.StatusCode is >= 400 and <= 599
-        ? badRequest.StatusCode
-        : StatusCodes.Status500InternalServerError;
-    if (status == StatusCodes.Status500InternalServerError)
-        app.Logger.LogError(error, "Unhandled server error");
-    else
-        app.Logger.LogWarning("Request rejected with {StatusCode}: {Message}", status, error?.Message);
-    if (context.Response.HasStarted) return;
-    context.Response.Clear();
-    context.Response.StatusCode = status;
-    await context.Response.WriteAsJsonAsync(new
-    {
-        error = status == StatusCodes.Status413PayloadTooLarge
-            ? "Request body exceeds the maximum allowed size."
-            : "The server could not process the request.",
-        traceId = Activity.Current?.Id ?? context.TraceIdentifier
-    }, context.RequestAborted);
-}));
-
-// The fallback web UI is optional: serve it only when wwwroot was copied next to the server.
-if (Directory.Exists(webRoot))
-{
-    app.UseDefaultFiles();
-    app.UseStaticFiles();
-}
-else
-{
-    app.Logger.LogWarning("Web UI directory {WebRoot} was not found; the static fallback UI is disabled.", webRoot);
-}
+var sessions = new Sessions();
+var drive = new DriveStore(storage, quota);
+var uploads = new UploadManager(storage, maximumFileBytes, quota, freeSpace, ttl, app.Logger);
+using var loginSlots = new SemaphoreSlim(3);
 
 app.Use(async (context, next) =>
 {
-    // Health probes are intentionally reachable without a transfer key.
-    if (context.Request.Path.StartsWithSegments("/healthz") || context.Request.Path.StartsWithSegments("/readyz"))
+    var headers = context.Response.Headers;
+    headers.CacheControl = "no-store";
+    headers.XContentTypeOptions = "nosniff";
+    headers.ContentSecurityPolicy = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+    headers["Referrer-Policy"] = "no-referrer";
+    headers["Cross-Origin-Resource-Policy"] = "same-origin";
+    try
+    {
+        await next();
+    }
+    catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { }
+    catch (Exception error) when (!context.Response.HasStarted)
+    {
+        var (status, message) = error switch
+        {
+            DriveException driveError => (driveError.StatusCode, driveError.Message),
+            BadHttpRequestException { StatusCode: 413 } => (413, "请求内容过大。"),
+            BadHttpRequestException or JsonException => (400, "请求格式有误。"),
+            _ => (500, "操作失败，请检查服务器存储和日志。")
+        };
+        if (status == 500) app.Logger.LogError(error, "Drive request failed");
+        await Error(status, message).ExecuteAsync(context);
+    }
+});
+
+// Only the bundled assets are public, even if an operator places STORAGE_DIR under wwwroot.
+var assets = new Dictionary<string, string>
+{
+    ["/"] = "index.html", ["/index.html"] = "index.html", ["/style.css"] = "style.css",
+    ["/app.js"] = "app.js", ["/coast.svg"] = "coast.svg", ["/logo.svg"] = "logo.svg"
+};
+var types = new Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider();
+foreach (var (url, name) in assets)
+{
+    var path = Path.Combine(serverRoot, "wwwroot", name);
+    if (!File.Exists(path) || !types.TryGetContentType(name, out var contentType))
+        throw new FileNotFoundException("缺少网页资源", path);
+    app.MapGet(url, () => Results.File(path, contentType));
+}
+
+app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
+app.MapGet("/readyz", () =>
+{
+    try
+    {
+        var probe = Path.Combine(storage, ".ready-" + Guid.NewGuid().ToString("N"));
+        using var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+        stream.WriteByte(0);
+        return Results.Ok(new { status = "ready" });
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.StatusCode(503);
+    }
+});
+
+app.UseRouting();
+app.UseRateLimiter();
+app.Use(async (context, next) =>
+{
+    var request = context.Request;
+    if (context.GetEndpoint()?.Metadata.GetMetadata<DriveRoute>() is not { } route)
     {
         await next();
         return;
     }
-    var digest = context.Request.Headers["X-Transfer-Key"].ToString();
-    if (digest.Length != 64 || !digest.All(Uri.IsHexDigit))
+
+    if (route.Private && !sessions.Authenticate(context, out _))
     {
-        await WriteJsonError(context, StatusCodes.Status401Unauthorized,
-            "A valid 64-character hex X-Transfer-Key header is required.");
+        await Error(401, "请重新登录。").ExecuteAsync(context);
         return;
     }
-    var roomId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("room:" + digest.ToUpperInvariant())));
-    context.Items["room"] = rooms.GetOrAdd(roomId, id => new Room(Path.Combine(storage, id + ".json"), storage, app.Logger, roomQuotaBytes));
+    // A cross-origin form cannot send this header and the server never enables CORS.
+    if (!HttpMethods.IsGet(request.Method) && (request.Headers["X-Drive"] != "1" ||
+        request.Headers["Sec-Fetch-Site"] == "cross-site"))
+    {
+        await Error(403, "请从网盘页面操作。").ExecuteAsync(context);
+        return;
+    }
+    if (request.ContentLength > route.Limit)
+    {
+        await Error(413, "请求内容过大。").ExecuteAsync(context);
+        return;
+    }
+    if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } feature)
+        feature.MaxRequestBodySize = route.Limit;
     await next();
 });
 
-app.MapGet("/healthz", () => Results.Json(new
+var api = app.MapGroup("/api").WithMetadata(new DriveRoute());
+api.MapPost("/login", async (HttpContext context) =>
 {
-    status = "ok",
-    service = serviceName,
-    version,
-    uptimeSeconds = (Environment.TickCount64 - processStarted) / 1000
-}));
-
-app.MapGet("/readyz", () =>
-{
-    var storageReady = ProbeStorage(storage);
-    return Results.Json(new
-    {
-        status = storageReady ? "ready" : "degraded",
-        service = serviceName,
-        version,
-        storage = storageReady
-    }, statusCode: storageReady ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable);
-});
-
-app.MapGet("/api/items", (HttpContext context) => ((Room)context.Items["room"]!).Snapshot());
-
-app.MapGet("/api/v2/capabilities", () => Results.Json(new ServerCapabilities(
-    2, true, true, true, http3Active, maximumFileBytes, UploadManager.ChunkSize, roomQuotaBytes)));
-
-app.MapPost("/api/v2/uploads", async (HttpContext context) =>
-{
-    var request = await ReadJsonAsync<UploadInitRequest>(context);
-    if (request is null)
-        return JsonError(context, StatusCodes.Status400BadRequest, "A valid upload request is required.");
+    var body = await Json<LoginRequest>(context);
+    if (!loginSlots.Wait(0)) return Error(429, "登录请求过多，请稍后重试。");
     try
     {
-        var sender = context.Request.Headers["X-Device-Id"].ToString();
-        return Results.Json(uploads.Init((Room)context.Items["room"]!, request, sender));
+        if (!password.Verify(body.Password)) return Error(401, "密码错误，请重新输入。");
+        sessions.Login(context);
+        return Results.NoContent();
     }
-    catch (UploadException exception)
-    {
-        return JsonError(context, exception.StatusCode, exception.Message);
-    }
-});
+    finally { loginSlots.Release(); }
+}).WithMetadata(new DriveRoute(4096, Private: false)).RequireRateLimiting("login");
 
-app.MapGet("/api/v2/uploads/{id:guid}", (HttpContext context, Guid id) =>
+api.MapPost("/logout", (HttpContext context) =>
 {
-    try
-    {
-        return Results.Json(uploads.Get((Room)context.Items["room"]!, id));
-    }
-    catch (UploadException exception)
-    {
-        return JsonError(context, exception.StatusCode, exception.Message);
-    }
+    sessions.Logout(context);
+    return Results.NoContent();
 });
-
-app.MapPut("/api/v2/uploads/{id:guid}/chunks/{index:int}", async (HttpContext context, Guid id, int index) =>
+api.MapGet("/items", () => drive.Snapshot(maximumFileBytes));
+api.MapPost("/items/move", async (HttpContext context) =>
 {
-    try
-    {
-        var result = await uploads.PutChunkAsync((Room)context.Items["room"]!, id, index, context, context.RequestAborted);
-        return Results.Json(result);
-    }
-    catch (UploadException exception)
-    {
-        return JsonError(context, exception.StatusCode, exception.Message);
-    }
-});
-
-app.MapPost("/api/v2/uploads/{id:guid}/complete", async (HttpContext context, Guid id) =>
+    var body = await Json<MoveRequest>(context);
+    drive.Move(body.Ids, body.ParentId);
+    return Results.NoContent();
+}).WithMetadata(new DriveRoute(1024 * 1024));
+api.MapDelete("/items/{id:guid}", (Guid id) =>
+    drive.Delete(id) ? Results.NoContent() : Results.NotFound());
+api.MapPost("/folders", async (HttpContext context) =>
 {
-    try
-    {
-        return Results.Json(await uploads.CompleteAsync((Room)context.Items["room"]!, id));
-    }
-    catch (UploadException exception)
-    {
-        return JsonError(context, exception.StatusCode, exception.Message);
-    }
+    var body = await Json<CreateFolderRequest>(context);
+    return Results.Ok(drive.CreateFolder(body.Name, body.ParentId, Sender(context)));
 });
-
-app.MapDelete("/api/v2/uploads/{id:guid}", (HttpContext context, Guid id) =>
-    uploads.Cancel((Room)context.Items["room"]!, id) ? Results.NoContent() : Results.NotFound());
-
-app.MapGet("/api/events", async (HttpContext context) =>
+api.MapPatch("/folders/{id:guid}", async (HttpContext context, Guid id) =>
 {
-    context.Response.Headers.CacheControl = "no-cache";
-    context.Response.Headers.Connection = "keep-alive";
-    context.Response.ContentType = "text/event-stream";
-    var room = (Room)context.Items["room"]!;
-    using var subscription = room.Subscribe();
-    await context.Response.WriteAsync("data: ready\n\n", context.RequestAborted);
-    await context.Response.Body.FlushAsync(context.RequestAborted);
-    await foreach (var _ in subscription.Reader.ReadAllAsync(context.RequestAborted))
-    {
-        await context.Response.WriteAsync("data: changed\n\n", context.RequestAborted);
-        await context.Response.Body.FlushAsync(context.RequestAborted);
-    }
+    var body = await Json<RenameRequest>(context);
+    return drive.Rename(id, "folder", body.Name) ? Results.NoContent() : Results.NotFound();
 });
-
-app.MapPost("/api/text", async (HttpContext context) =>
+api.MapPatch("/files/{id:guid}", async (HttpContext context, Guid id) =>
 {
-    var request = await ReadJsonAsync<TextRequest>(context);
-    if (request is null || string.IsNullOrEmpty(request.Text) || request.Text.Length > MaximumTextLength)
-        return JsonError(context, StatusCodes.Status400BadRequest, "Text must contain 1 to 1,000,000 characters.");
-    var item = new TransferItem(Guid.NewGuid(), "text", context.Request.Headers["X-Device-Id"].ToString(),
-        request.Text, null, Encoding.UTF8.GetByteCount(request.Text), DateTimeOffset.UtcNow, "已传至服务器", "中继");
-    if (!((Room)context.Items["room"]!).TryAdd(item))
-        return JsonError(context, StatusCodes.Status507InsufficientStorage, "The room quota would be exceeded.");
-    return Results.Ok(item);
+    var body = await Json<RenameRequest>(context);
+    return drive.Rename(id, "file", body.Name) ? Results.NoContent() : Results.NotFound();
 });
-
-app.MapPost("/api/files", async (HttpContext context) =>
+api.MapGet("/events", async (HttpContext context) =>
 {
-    var name = Path.GetFileName(context.Request.Query["name"].ToString());
-    if (string.IsNullOrWhiteSpace(name))
-        return JsonError(context, StatusCodes.Status400BadRequest, "A non-empty file name query parameter is required.");
-    if (context.Request.ContentLength is null)
-        return JsonError(context, StatusCodes.Status400BadRequest, "A Content-Length header is required.");
-    // Handler-side guard: Kestrel already rejects bodies above the limit, but the relay limit
-    // must also hold when a proxy or a different host limit lets the request through.
-    if (context.Request.ContentLength is long contentLength && contentLength > maximumFileBytes)
-        return JsonError(context, StatusCodes.Status413PayloadTooLarge, "The file exceeds the configured relay limit.");
-    var room = (Room)context.Items["room"]!;
-    var id = Guid.NewGuid();
-    var path = Path.Combine(storage, id.ToString("N"));
-    try
-    {
-        long length = 0;
-        var tooLarge = false;
-        string hash;
-        await using (var file = File.Create(path))
-        using (var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
-        {
-            var buffer = new byte[65536];
-            int count;
-            while ((count = await context.Request.Body.ReadAsync(buffer)) != 0)
-            {
-                if (length + count > maximumFileBytes) { tooLarge = true; break; }
-                await file.WriteAsync(buffer.AsMemory(0, count));
-                digest.AppendData(buffer, 0, count);
-                length += count;
-            }
-            hash = Convert.ToHexString(digest.GetHashAndReset());
-        }
-        if (tooLarge) { File.Delete(path); return JsonError(context, StatusCodes.Status413PayloadTooLarge, "The file exceeds the configured relay limit."); }
-        var item = new TransferItem(id, "file", context.Request.Headers["X-Device-Id"].ToString(),
-            null, name, length, DateTimeOffset.UtcNow, "已传至服务器", "中继", hash);
-        if (!room.TryAdd(item))
-        {
-            File.Delete(path);
-            return JsonError(context, StatusCodes.Status507InsufficientStorage, "The room quota would be exceeded.");
-        }
-        return Results.Ok(item);
-    }
-    catch
-    {
-        File.Delete(path);
-        throw;
-    }
+    if (sessions.Authenticate(context, out var expiry)) await drive.WatchAsync(context, expiry);
+    else context.Response.StatusCode = 401;
 });
 
-app.MapPost("/api/direct-files", async (HttpContext context) =>
+api.MapPost("/text", async (HttpContext context) =>
 {
-    var request = await ReadJsonAsync<DirectFileRequest>(context);
-    if (request is null || request.Id == Guid.Empty || string.IsNullOrWhiteSpace(request.FileName) ||
-        request.Size < 0 || request.Sha256 is not { Length: 64 } || !request.Sha256.All(Uri.IsHexDigit))
-        return JsonError(context, StatusCodes.Status400BadRequest, "Invalid direct file metadata.");
-    var item = new TransferItem(request.Id, "file", context.Request.Headers["X-Device-Id"].ToString(),
-        null, Path.GetFileName(request.FileName), request.Size, DateTimeOffset.UtcNow, "等待接收", "局域网直连", request.Sha256);
-    if (!((Room)context.Items["room"]!).TryAdd(item))
-        return JsonError(context, StatusCodes.Status507InsufficientStorage, "The room is at capacity.");
-    return Results.Ok(item);
-});
-
-app.MapGet("/api/files/{id:guid}", (HttpContext context, Guid id) =>
+    var body = await Json<TextRequest>(context);
+    if (string.IsNullOrEmpty(body.Text) || body.Text.Length > 1_000_000)
+        return Error(400, "请发送 1～1,000,000 个字符。");
+    using var stream = new MemoryStream(Encoding.UTF8.GetBytes(body.Text));
+    return Results.Ok(await uploads.StoreAsync(drive, stream, stream.Length, Sender(context), null, body.Text, context.RequestAborted));
+}).WithMetadata(new DriveRoute(8 * 1024 * 1024));
+api.MapGet("/text/{id:guid}", (Guid id) => drive.Read(id, "text"));
+api.MapPost("/files", async (HttpContext context, Guid? parentId) =>
 {
-    var room = (Room)context.Items["room"]!;
-    if (room.Find(id) is not { Kind: "file" } item) return Results.NotFound();
-    var path = Path.Combine(storage, id.ToString("N"));
-    return File.Exists(path) ? Results.File(path, "application/octet-stream", item.FileName, enableRangeProcessing: true) : Results.NotFound();
-});
+    var name = context.Request.Query["name"].ToString();
+    if (!DriveStore.ValidName(name)) return Error(400, "文件名无效，请检查名称和长度。");
+    if (context.Request.ContentLength is not long size) return Error(411, "上传需要指定文件大小。");
+    return Results.Ok(await uploads.StoreAsync(drive, context.Request.Body, size,
+        Sender(context), name, null, context.RequestAborted, parentId));
+}).WithMetadata(new DriveRoute(maximumFileBytes));
+api.MapGet("/files/{id:guid}", (Guid id) => drive.Read(id, "file"));
+api.MapGet("/files/{id:guid}/preview", (Guid id) => drive.Read(id, "file", preview: true));
 
-app.MapPost("/api/items/{id:guid}/received", (HttpContext context, Guid id) =>
-    ((Room)context.Items["room"]!).MarkReceived(id) ? Results.Ok() : Results.NotFound());
+api.MapGet("/v2/capabilities", () => new ServerCapabilities(
+    2, true, true, true, http3, maximumFileBytes, UploadManager.ChunkSize, quota));
+api.MapPost("/v2/uploads", async Task<UploadSessionInfo> (HttpContext context) =>
+    uploads.Init(drive, await Json<UploadInitRequest>(context), Sender(context)));
+api.MapGet("/v2/uploads/{id:guid}", (Guid id) => uploads.Get(id));
+api.MapPut("/v2/uploads/{id:guid}/chunks/{index:int}", (HttpContext context, Guid id, int index) =>
+    uploads.PutChunkAsync(id, index, context, context.RequestAborted))
+    .WithMetadata(new DriveRoute(UploadManager.ChunkSize * 2));
+api.MapPost("/v2/uploads/{id:guid}/complete", (Guid id) => uploads.CompleteAsync(drive, id));
+api.MapDelete("/v2/uploads/{id:guid}", (Guid id) => uploads.Cancel(id) ? Results.NoContent() : Results.NotFound());
 
-// JSON endpoints and upload chunks get narrower caps than the relay-wide limit. The chunk
-// endpoint additionally accepts gzip, so its compressed body may exceed the raw chunk size.
-app.Use(async (context, next) =>
-{
-    long limit = 0;
-    if (context.Request.Path == "/api/text") limit = 8L * 1024 * 1024;
-    else if (context.Request.Path == "/api/direct-files") limit = 1L * 1024 * 1024;
-    else if (context.Request.Path.StartsWithSegments("/api/v2/uploads") &&
-             context.Request.Path.Value?.Contains("/chunks/", StringComparison.Ordinal) == true)
-        limit = UploadManager.ChunkSize * 2L;
-    else if (context.Request.Path.StartsWithSegments("/api/v2/uploads"))
-        limit = 1L * 1024 * 1024;
-    if (limit > 0)
-    {
-        if (context.Request.ContentLength is long contentLength && contentLength > limit)
-        {
-            await WriteJsonError(context, StatusCodes.Status413PayloadTooLarge,
-                "The request body is too large for this endpoint.");
-            return;
-        }
-        var sizeFeature = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
-        if (sizeFeature is { IsReadOnly: false }) sizeFeature.MaxRequestBodySize = limit;
-    }
-    await next();
-});
-
-// Expired upload sessions are removed without keeping a room or request alive. The same
-// timer is deliberately simple: it runs on the host lifetime and logs only when it removes
-// something, so an idle server stays quiet.
-using var cleanupStop = new CancellationTokenSource();
+var stopping = app.Lifetime.ApplicationStopping;
 _ = Task.Run(async () =>
 {
-    using var timer = new PeriodicTimer(cleanupInterval);
+    using var timer = new PeriodicTimer(cleanup);
     try
     {
-        while (await timer.WaitForNextTickAsync(cleanupStop.Token))
-        {
-            var removed = uploads.CleanupExpired();
-            if (removed > 0) app.Logger.LogInformation("Removed {Count} expired upload sessions.", removed);
-        }
+        while (await timer.WaitForNextTickAsync(stopping)) uploads.CleanupExpired();
     }
-    catch (OperationCanceledException) when (cleanupStop.IsCancellationRequested) { }
+    catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
 });
-app.Lifetime.ApplicationStopping.Register(cleanupStop.Cancel);
-
 app.Run();
 
-static async Task<T?> ReadJsonAsync<T>(HttpContext context)
+static string[] LanUrls()
 {
-    try
-    {
-        return await context.Request.ReadFromJsonAsync<T>(context.RequestAborted);
-    }
-    catch (JsonException)
-    {
-        // Malformed payloads are a client error, not an unhandled server error.
-        return default;
-    }
+    var addresses = NetworkInterface.GetAllNetworkInterfaces()
+        .Where(n => n.OperationalStatus == OperationalStatus.Up)
+        .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+        .Select(a => a.Address)
+        .Where(ip => ip.GetAddressBytes() is [10, _, _, _] or [192, 168, _, _] or [172, >= 16 and <= 31, _, _]);
+    return addresses.Prepend(IPAddress.Loopback).Distinct().Select(ip => $"http://{ip}:5077").ToArray();
 }
 
-static IResult JsonError(HttpContext context, int statusCode, string message) =>
-    Results.Json(new
-    {
-        error = message,
-        traceId = Activity.Current?.Id ?? context.TraceIdentifier
-    }, statusCode: statusCode);
+static string Sender(HttpContext context) =>
+    context.Request.Headers["X-Device-Id"].ToString() is { Length: > 0 and <= 128 } sender ? sender : "web";
 
-static async Task WriteJsonError(HttpContext context, int statusCode, string message)
+static IResult Error(int status, string error) => Results.Json(new { error }, statusCode: status);
+
+static async Task<T> Json<T>(HttpContext context) where T : class
 {
-    if (context.Response.HasStarted) return;
-    context.Response.StatusCode = statusCode;
-    await context.Response.WriteAsJsonAsync(new
-    {
-        error = message,
-        traceId = Activity.Current?.Id ?? context.TraceIdentifier
-    }, context.RequestAborted);
+    if (!context.Request.HasJsonContentType()) throw new BadHttpRequestException("JSON required.");
+    return await context.Request.ReadFromJsonAsync<T>(context.RequestAborted) ?? throw new JsonException();
 }
 
-static bool ProbeStorage(string directory)
-{
-    try
-    {
-        Directory.CreateDirectory(directory);
-        var probe = Path.Combine(directory, ".ready-" + Guid.NewGuid().ToString("N"));
-        using var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
-        stream.WriteByte(0);
-        return true;
-    }
-    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-    {
-        return false;
-    }
-}
-
-sealed class Room
-{
-    private readonly List<TransferItem> _items = [];
-    private readonly object _gate = new();
-    private readonly string _path;
-    private readonly string _storage;
-    private readonly ILogger _logger;
-    private readonly long _quotaBytes;
-    private readonly Dictionary<Guid, Channel<string>> _subscribers = [];
-    private long _usedBytes;
-
-    public Room(string path, string storage, ILogger logger, long quotaBytes)
-    {
-        _path = path;
-        _storage = storage;
-        _logger = logger;
-        _quotaBytes = quotaBytes;
-        Id = Path.GetFileNameWithoutExtension(path);
-        Load();
-    }
-
-    public string Id { get; }
-    public long UsedBytes { get { lock (_gate) return _usedBytes; } }
-
-    public bool TryAdd(TransferItem item)
-    {
-        lock (_gate)
-        {
-            var size = StorageSize(item);
-            if (_usedBytes + size > _quotaBytes) return false;
-            _items.Insert(0, item);
-            _usedBytes += size;
-            if (_items.Count > 200)
-            {
-                foreach (var old in _items.Skip(200))
-                {
-                    _usedBytes -= StorageSize(old);
-                    if (old.Kind == "file" && old.Transport == "中继")
-                    {
-                        try { File.Delete(Path.Combine(_storage, old.Id.ToString("N"))); }
-                        catch (IOException) { }
-                        catch (UnauthorizedAccessException) { }
-                    }
-                }
-                _items.RemoveRange(200, _items.Count - 200);
-                if (_usedBytes < 0) _usedBytes = 0;
-            }
-            Save();
-            Notify();
-            return true;
-        }
-    }
-
-    public TransferItem? FindByHash(string sha256)
-    {
-        lock (_gate)
-        {
-            return _items.FirstOrDefault(item =>
-                item.Kind == "file" &&
-                item.Transport == "中继" &&
-                string.Equals(item.Sha256, sha256, StringComparison.OrdinalIgnoreCase) &&
-                File.Exists(Path.Combine(_storage, item.Id.ToString("N"))));
-        }
-    }
-
-    public TransferItem[] Snapshot()
-    {
-        lock (_gate) return _items.ToArray();
-    }
-
-    public TransferItem? Find(Guid id)
-    {
-        lock (_gate) return _items.FirstOrDefault(item => item.Id == id);
-    }
-
-    public bool MarkReceived(Guid id)
-    {
-        lock (_gate)
-        {
-            var index = _items.FindIndex(item => item.Id == id);
-            if (index < 0) return false;
-            _items[index] = _items[index] with { Status = "已接收" };
-            Save();
-            Notify();
-            return true;
-        }
-    }
-
-    public Subscription Subscribe()
-    {
-        lock (_gate)
-        {
-            var id = Guid.NewGuid();
-            var channel = Channel.CreateBounded<string>(new BoundedChannelOptions(16)
-            {
-                FullMode = BoundedChannelFullMode.DropOldest,
-                SingleReader = true,
-                SingleWriter = false
-            });
-            _subscribers[id] = channel;
-            return new Subscription(channel.Reader, () => { lock (_gate) _subscribers.Remove(id); });
-        }
-    }
-
-    private void Load()
-    {
-        if (!File.Exists(_path)) return;
-        try
-        {
-            var items = JsonSerializer.Deserialize<List<TransferItem?>>(File.ReadAllText(_path)) ?? [];
-            _items.AddRange(items.OfType<TransferItem>().Take(200));
-            _usedBytes = _items.Sum(item => StorageSize(item));
-        }
-        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
-        {
-            // Corrupted metadata must never fail a request: quarantine it and start empty.
-            _items.Clear();
-            _usedBytes = 0;
-            if (TryQuarantine(out var quarantineFile))
-                _logger.LogWarning(exception,
-                    "Room metadata {RoomFile} was unreadable; quarantined as {QuarantineFile} and started an empty room.",
-                    Path.GetFileName(_path), quarantineFile);
-            else
-                _logger.LogWarning(exception,
-                    "Room metadata {RoomFile} was unreadable and could not be quarantined; started an empty room.",
-                    Path.GetFileName(_path));
-        }
-    }
-
-    private long StorageSize(TransferItem item) =>
-        item.Kind == "file" && item.Transport == "中继" && item.Size > 0 ? item.Size : 0;
-
-    private bool TryQuarantine(out string quarantineFile)
-    {
-        quarantineFile = _path + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'");
-        if (File.Exists(quarantineFile)) quarantineFile += "-" + Guid.NewGuid().ToString("N")[..8];
-        try
-        {
-            File.Move(_path, quarantineFile);
-            return true;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            _logger.LogWarning(exception, "Could not quarantine unreadable room metadata file.");
-            return false;
-        }
-    }
-
-    private void Notify()
-    {
-        foreach (var channel in _subscribers.Values) channel.Writer.TryWrite("changed");
-    }
-
-    private void Save()
-    {
-        var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(_items));
-        File.Move(temporary, _path, true);
-    }
-}
-
-sealed class Subscription(ChannelReader<string> reader, Action dispose) : IDisposable
-{
-    public ChannelReader<string> Reader => reader;
-    public void Dispose() => dispose();
-}
+internal sealed record DriveRoute(long Limit = 8192, bool Private = true);
+internal sealed record LoginRequest(string Password);
+internal sealed record TextRequest(string Text);
+internal sealed record RenameRequest(string Name);
+internal sealed record CreateFolderRequest(string Name, Guid? ParentId);
+internal sealed record MoveRequest(Guid[] Ids, [property: System.Text.Json.Serialization.JsonRequired] Guid? ParentId);

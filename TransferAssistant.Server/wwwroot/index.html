@@ -2,34 +2,145 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>跨端传输 · 网页备用</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#fff8ed">
+  <title>枫屿网盘</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
 </head>
 <body>
-  <header><strong>跨端传输</strong><span>网页备用</span></header>
-  <main>
-    <section id="login">
-      <h1>连接传输空间</h1>
-      <p class="hint">网页是备用入口：文本和文件都经服务器中继，网页端的文件不参与局域网直连。</p>
-      <label for="key">个人密钥</label>
-      <div class="login-row"><input id="key" type="password" autocomplete="off" placeholder="输入与客户端相同的密钥"><button id="connect">连接</button></div>
-      <p id="secure-hint" class="hint warn" hidden></p>
-    </section>
-    <section id="workspace" hidden>
-      <div class="heading"><h1>跨端传输</h1><button id="logout" class="subtle">退出</button></div>
-      <div class="tabs" role="tablist" aria-label="传输类型">
-        <button id="text-tab" class="tab active" role="tab" aria-selected="true">文本</button>
-        <button id="file-tab" class="tab" role="tab" aria-selected="false">文件</button>
+  <main id="login" hidden>
+    <form id="login-form" class="login-box">
+      <img width="74" height="74" src="/logo.svg" alt="">
+      <h1>枫屿网盘</h1>
+      <p>登录你的私人云空间</p>
+      <label for="password">访问密码</label>
+      <div class="password-field">
+        <i data-icon="lock"></i>
+        <input id="password" type="password" placeholder="输入网盘密码" required maxlength="256" autocomplete="current-password">
+        <button type="button" class="icon" id="reveal" aria-label="显示密码"><i data-icon="eye"></i></button>
       </div>
-      <form id="send-form"><label for="message">发送文本</label><textarea id="message" rows="5" placeholder="输入要传输的文本"></textarea><button>发送</button></form>
-      <form id="file-form" hidden><label for="file">发送文件</label><div class="file-row"><input id="file" type="file"><button id="upload">上传</button></div><progress id="upload-progress" max="100" value="0" hidden></progress><small id="upload-state"></small><p class="hint">网页端上传与下载均通过服务器中继；局域网直连文件请用桌面或 Android 客户端接收。</p></form>
-      <p class="hint">复制文本优先使用浏览器剪贴板 API（需要 HTTPS 或 localhost，并允许剪贴板权限）；不可用时自动回退到旧式复制，仍失败请手动选中文本复制。</p>
-      <div class="heading history"><h2 id="list-title">最近 10 条文本</h2><button id="refresh" class="subtle">刷新</button></div>
-      <div id="items"></div>
-    </section>
-    <p id="status" role="status" aria-live="polite"></p>
+      <button id="enter" class="primary">登录网盘<i data-icon="arrow"></i></button>
+      <div id="login-error" role="alert"></div>
+    </form>
   </main>
-  <script src="/app.js" defer></script>
+
+  <div id="workspace" hidden>
+    <aside>
+      <div class="brand"><img width="38" height="38" src="/logo.svg" alt="">枫屿网盘</div>
+      <nav id="categories" aria-label="网盘分类"></nav>
+      <div class="quota">
+        <div><i data-icon="drive"></i>存储空间<span id="percent"></span></div>
+        <progress id="usage" max="1" value="0"></progress>
+        <span id="capacity"></span>
+      </div>
+    </aside>
+    <main id="desk">
+      <header>
+        <svg class="maple-sprig" aria-hidden="true" viewBox="0 0 215 80">
+          <defs>
+            <path id="leaf" d="M0-24 4-12 7-15 4-3 13-14 12-9 20-12 16-5 20-6 9 3 23 0 19 4 23 6 10 9 13 12 2 10 0 8-2 10-14 12-10 8-24 5-18 4-22-1-8 3-19-8-14-6-17-14-10-10-11-15-4-4-7-15-4-12Z"/>
+          </defs>
+          <g stroke="#93633d" stroke-linecap="round" fill="none">
+            <path stroke-width="2" d="M192-5Q158 5 106 6L49 31"/>
+            <path d="M52 30 31 45M103 7 86 29 88 42M86 29 68 38M145 4 124 28M147 4 152 15 177 18M37 36 27 33"/>
+          </g>
+          <use href="#leaf" fill="#e3a03e" transform="translate(23 31) rotate(-72) scale(.43)"/>
+          <use href="#leaf" fill="#c7471a" transform="translate(30 50) rotate(156) scale(.57)"/>
+          <use href="#leaf" fill="#ed872e" transform="translate(61 40) rotate(-114) scale(.77)"/>
+          <use href="#leaf" fill="#af3024" transform="translate(91 47) rotate(169) scale(.94)"/>
+          <use href="#leaf" fill="#df5b21" transform="translate(120 29) rotate(-137) scale(.8)"/>
+          <use href="#leaf" fill="#f1aa3f" transform="translate(144 24) rotate(-158) scale(.48)"/>
+          <use href="#leaf" fill="#bc3621" transform="translate(182 22) rotate(116) scale(.84)"/>
+        </svg>
+        <div class="mobile-brand brand"><img width="32" height="32" src="/logo.svg" alt="">枫屿网盘</div>
+        <label class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="搜索文件" aria-label="搜索"></label>
+        <span id="sync"><i data-icon="cloud"></i><span>已同步</span></span>
+        <button id="refresh" class="icon" title="刷新" aria-label="刷新"><i data-icon="refresh"></i></button>
+        <button id="logout" title="退出登录"><i data-icon="logout"></i><span>退出登录</span></button>
+      </header>
+      <div class="content">
+        <nav id="mobile-tabs" aria-label="切换内容">
+          <button data-category="all">我的文件</button><button data-category="text">文本中转</button>
+        </nav>
+        <section class="heading">
+          <div class="heading-title"><h1 id="heading">全部文件</h1><span id="count"></span></div>
+          <div id="file-actions">
+            <input type="file" multiple id="picker" hidden>
+            <button id="new-folder" class="secondary"><i data-icon="folderPlus"></i>新建文件夹</button>
+            <button id="upload" class="primary"><i data-icon="upload"></i>上传文件</button>
+          </div>
+        </section>
+        <nav id="mobile-categories" aria-label="文件分类"></nav>
+        <form id="composer" hidden>
+          <textarea id="message" aria-label="中转文本" rows="4" placeholder="在这里粘贴或输入要传到其他设备的文本…" required></textarea>
+          <div><small id="characters"></small><small class="shortcut">Ctrl / ⌘ + Enter 发送</small>
+            <button class="primary" id="send"><i data-icon="send"></i>发送文本</button></div>
+        </form>
+        <section class="toolbar" id="toolbar">
+          <label class="select-label"><input type="checkbox" id="select-all">全选</label>
+          <div id="batch" hidden>
+            <button id="batch-move">移动到</button>
+            <button class="danger" id="batch-delete"></button>
+          </div>
+          <span class="spacer"></span>
+          <label class="sort">
+            <i data-icon="sort"></i>
+            <select id="sort" aria-label="排序方式">
+              <option value="newest">最新上传</option><option value="oldest">最早上传</option>
+              <option value="name">名称排序</option><option value="size">大小排序</option>
+            </select>
+            <i data-icon="chevron"></i>
+          </label>
+          <div id="view-modes">
+            <button class="icon" id="list-mode" aria-label="列表视图" title="列表视图"><i data-icon="list"></i></button>
+            <button class="icon" id="grid-mode" aria-label="网格视图" title="网格视图"><i data-icon="grid"></i></button>
+          </div>
+        </section>
+        <div id="list-header" class="file-row">
+          <span></span><span>文件名</span><span>大小</span><span>上传时间</span><span>操作</span>
+        </div>
+        <section id="items" aria-label="内容列表"></section>
+        <section id="empty" hidden>
+          <div class="islet" aria-hidden="true">
+            <svg viewBox="-24 -24 48 48"><use href="#leaf"/></svg>
+          </div>
+          <h2></h2><p></p>
+          <button id="empty-action" class="secondary"></button>
+        </section>
+        <footer id="footnote"></footer>
+      </div>
+    </main>
+  </div>
+
+  <div id="drop" hidden><i data-icon="upload"></i>松开以上传到<span id="destination"></span></div>
+  <section id="queue" hidden aria-label="上传列表">
+    <div><strong id="queue-title"></strong>
+      <button class="icon" id="fold" aria-label="收起上传列表"><i data-icon="chevron"></i></button>
+      <button class="icon" id="clear" aria-label="关闭上传列表"><i data-icon="x"></i></button>
+    </div>
+    <div id="tasks"></div>
+  </section>
+  <dialog id="edit" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <h2 id="edit-title"></h2><p id="edit-message"></p>
+      <input id="new-name" required maxlength="255" aria-label="新文件名">
+      <select id="move-target" hidden disabled aria-label="目标文件夹"></select>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" id="cancel">取消</button>
+        <button id="confirm" class="primary"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="preview" aria-labelledby="preview-title">
+    <div class="preview-head">
+      <h2 id="preview-title"></h2>
+      <a class="icon" id="preview-download" download aria-label="下载" title="下载"><i data-icon="download"></i></a>
+      <button class="icon" id="close-preview" aria-label="关闭预览"><i data-icon="x"></i></button>
+    </div>
+    <div id="media"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
 </body>
 </html>

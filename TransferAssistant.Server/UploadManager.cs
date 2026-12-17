@@ -2,14 +2,8 @@ using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
-using TransferAssistant.Core;
 
 namespace TransferAssistant.Server;
-
-internal sealed class UploadException(int statusCode, string message) : Exception(message)
-{
-    public int StatusCode { get; } = statusCode;
-}
 
 internal sealed class UploadManager
 {
@@ -21,7 +15,7 @@ internal sealed class UploadManager
     private readonly string _storage;
     private readonly string _root;
     private readonly long _maxFileBytes;
-    private readonly long _roomQuotaBytes;
+    private readonly long _quotaBytes;
     private readonly long _minFreeBytes;
     private readonly TimeSpan _ttl;
     private readonly ILogger _logger;
@@ -30,7 +24,7 @@ internal sealed class UploadManager
     public UploadManager(
         string storage,
         long maxFileBytes,
-        long roomQuotaBytes,
+        long quotaBytes,
         long minFreeBytes,
         TimeSpan ttl,
         ILogger logger)
@@ -38,7 +32,7 @@ internal sealed class UploadManager
         _storage = storage;
         _root = Path.Combine(storage, "uploads");
         _maxFileBytes = maxFileBytes;
-        _roomQuotaBytes = roomQuotaBytes;
+        _quotaBytes = quotaBytes;
         _minFreeBytes = minFreeBytes;
         _ttl = ttl;
         _logger = logger;
@@ -46,38 +40,90 @@ internal sealed class UploadManager
         Load();
     }
 
-    public long MaxFileBytes => _maxFileBytes;
-    public int DefaultChunkSize => ChunkSize;
-    public long RoomQuotaBytes => _roomQuotaBytes;
+    private readonly object _reservations = new();
+    private long _streamingBytes;
+    private long ActiveBytes => _streamingBytes + _sessions.Values.Where(s => !s.IsExpired).Sum(s => s.Size);
 
-    public long ActiveBytes(string roomId) =>
-        _sessions.Values.Where(session => session.RoomId == roomId && !session.IsExpired).Sum(session => session.Size);
+    public async Task<TransferItem> StoreAsync(DriveStore drive, Stream source, long size, string sender,
+        string? name, string? text, CancellationToken cancellation, Guid? parentId = null)
+    {
+        drive.RequireFolder(parentId);
+        if (name is not null && size > _maxFileBytes)
+            throw new DriveException(413, "文件超过了单个文件的大小上限。");
+        lock (_reservations)
+        {
+            EnsureCapacity(drive, size);
+            _streamingBytes += size;
+        }
+        var id = Guid.NewGuid();
+        var path = drive.PathFor(id);
+        try
+        {
+            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                CopyBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                var buffer = new byte[CopyBufferSize];
+                long length = 0;
+                int count;
+                while ((count = await source.ReadAsync(buffer, cancellation)) > 0)
+                {
+                    length += count;
+                    if (length > size) throw new DriveException(413, "请求体超出声明的大小。");
+                    digest.AppendData(buffer, 0, count);
+                    await output.WriteAsync(buffer.AsMemory(0, count), cancellation);
+                }
+                if (length != size) throw new DriveException(400, "上传中断，请重试。");
+            }
+            // Keep a short preview in the index. The complete UTF-8 text is stored with the files.
+            var end = Math.Min(text?.Length ?? 0, 240);
+            if (end > 0 && char.IsHighSurrogate(text![end - 1])) end--;
+            var item = new TransferItem(id, name is null ? "text" : "file", sender, text?[..end], name, size,
+                DateTimeOffset.UtcNow, "已传至服务器", "中继", Convert.ToHexString(digest.GetHashAndReset()),
+                text?.Length > end, parentId);
+            drive.Add(item);
+            return item;
+        }
+        catch
+        {
+            TryDelete(path);
+            throw;
+        }
+        finally
+        {
+            lock (_reservations) _streamingBytes -= size;
+        }
+    }
 
-    public UploadSessionInfo Init(Room room, UploadInitRequest request, string sender = "")
+    public UploadSessionInfo Init(DriveStore drive, UploadInitRequest request, string sender)
+    {
+        lock (_reservations) return Reserve(drive, request, sender);
+    }
+
+    private UploadSessionInfo Reserve(DriveStore drive, UploadInitRequest request, string sender)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var fileName = Path.GetFileName(request.FileName ?? string.Empty);
-        if (string.IsNullOrWhiteSpace(fileName) || fileName.Length > 255)
-            throw new UploadException(StatusCodes.Status400BadRequest, "A non-empty file name is required.");
+        var fileName = request.FileName;
+        if (!DriveStore.ValidName(fileName))
+            throw new DriveException(StatusCodes.Status400BadRequest, "A non-empty file name is required.");
         if (request.Size < 0 || request.Size > _maxFileBytes)
-            throw new UploadException(StatusCodes.Status413PayloadTooLarge, "The file exceeds the configured relay limit.");
+            throw new DriveException(StatusCodes.Status413PayloadTooLarge, "The file exceeds the configured relay limit.");
         if (request.Sha256 is not { Length: 64 } || !request.Sha256.All(Uri.IsHexDigit))
-            throw new UploadException(StatusCodes.Status400BadRequest, "A 64-character hex SHA-256 is required.");
+            throw new DriveException(StatusCodes.Status400BadRequest, "A 64-character hex SHA-256 is required.");
 
         var hash = request.Sha256.ToUpperInvariant();
 
-        // File-level deduplication: a byte-identical relay file already in this room is reused
-        // instead of transferred and stored again.
-        if (room.FindByHash(hash) is { Kind: "file", Transport: "中继" } existing &&
+        // Reusing an item in another folder would leave the destination empty.
+        if (drive.FindByHash(hash, request.ParentId) is { Kind: "file", Transport: "中继" } existing &&
             existing.Size == request.Size &&
             File.Exists(Path.Combine(_storage, existing.Id.ToString("N"))))
         {
             return new UploadSessionInfo(Guid.Empty, existing.FileName ?? fileName, existing.Size, hash,
-                0, 0, existing.Size, [], DateTimeOffset.UtcNow, true, existing);
+                0, 0, existing.Size, [], DateTimeOffset.UtcNow, true, existing, request.ParentId);
         }
 
         var active = _sessions.Values.FirstOrDefault(session =>
-            session.RoomId == room.Id &&
+            session.ParentId == request.ParentId &&
             session.Sha256 == hash &&
             session.Size == request.Size &&
             session.FileName == fileName &&
@@ -85,11 +131,11 @@ internal sealed class UploadManager
         if (active is not null)
             return ToInfo(active);
 
-        var totalChunks = request.Size == 0 ? 0 : (int)((request.Size + ChunkSize - 1) / ChunkSize);
-        if (totalChunks > MaximumChunks)
-            throw new UploadException(StatusCodes.Status413PayloadTooLarge, "The file requires too many chunks.");
+        if (request.Size > (long)MaximumChunks * ChunkSize)
+            throw new DriveException(StatusCodes.Status413PayloadTooLarge, "The file requires too many chunks.");
 
-        EnsureCapacity(room, request.Size);
+        var totalChunks = (int)((request.Size + ChunkSize - 1) / ChunkSize);
+        EnsureCapacity(drive, request.Size);
 
         var id = Guid.NewGuid();
         var directory = Path.Combine(_root, id.ToString("N"));
@@ -97,7 +143,7 @@ internal sealed class UploadManager
         var session = new UploadSession
         {
             Id = id,
-            RoomId = room.Id,
+            ParentId = request.ParentId,
             Sender = string.IsNullOrWhiteSpace(request.Sender) ? sender : request.Sender,
             FileName = fileName,
             Size = request.Size,
@@ -110,23 +156,21 @@ internal sealed class UploadManager
         };
         SaveMetadata(session);
         _sessions[id] = session;
-        _logger.LogInformation("Upload {UploadId} initialized for room {RoomId}: {FileName} ({Size} bytes)",
-            id, room.Id, fileName, request.Size);
         return ToInfo(session);
     }
 
-    public UploadSessionInfo Get(Room room, Guid uploadId)
+    public UploadSessionInfo Get(Guid uploadId)
     {
-        var session = Find(room, uploadId);
+        var session = Find(uploadId);
         return ToInfo(session);
     }
 
     public async Task<UploadChunkResult> PutChunkAsync(
-        Room room, Guid uploadId, int index, HttpContext context, CancellationToken cancellationToken)
+        Guid uploadId, int index, HttpContext context, CancellationToken cancellationToken)
     {
-        var session = Find(room, uploadId);
+        var session = Find(uploadId);
         if (index < 0 || index >= session.TotalChunks)
-            throw new UploadException(StatusCodes.Status400BadRequest, "Chunk index is out of range.");
+            throw new DriveException(StatusCodes.Status400BadRequest, "Chunk index is out of range.");
 
         var expectedLength = index == session.TotalChunks - 1
             ? session.Size - (long)index * session.ChunkSize
@@ -142,7 +186,7 @@ internal sealed class UploadManager
             {
                 return new UploadChunkResult(index, existing.Length, existing.Hash, true);
             }
-            throw new UploadException(StatusCodes.Status409Conflict, "A different chunk already exists at this index.");
+            throw new DriveException(StatusCodes.Status409Conflict, "A different chunk already exists at this index.");
         }
 
         var temporaryPath = chunkPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -169,7 +213,7 @@ internal sealed class UploadManager
                     {
                         length += count;
                         if (length > expectedLength)
-                            throw new UploadException(StatusCodes.Status400BadRequest, "Chunk is larger than expected.");
+                            throw new DriveException(StatusCodes.Status400BadRequest, "Chunk is larger than expected.");
                         await target.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
                         digest.AppendData(buffer, 0, count);
                     }
@@ -182,12 +226,12 @@ internal sealed class UploadManager
             }
 
             if (length != expectedLength)
-                throw new UploadException(StatusCodes.Status400BadRequest, "Chunk is shorter than expected.");
+                throw new DriveException(StatusCodes.Status400BadRequest, "Chunk is shorter than expected.");
 
             var suppliedHash = context.Request.Headers["X-Chunk-Sha256"].ToString();
             if (suppliedHash is { Length: > 0 } &&
                 !string.Equals(hash, suppliedHash, StringComparison.OrdinalIgnoreCase))
-                throw new UploadException(StatusCodes.Status400BadRequest, "Chunk SHA-256 does not match.");
+                throw new DriveException(StatusCodes.Status400BadRequest, "Chunk SHA-256 does not match.");
 
             File.Move(temporaryPath, chunkPath, overwrite: false);
             lock (session.MetadataGate)
@@ -200,7 +244,7 @@ internal sealed class UploadManager
         catch (InvalidDataException)
         {
             TryDelete(temporaryPath);
-            throw new UploadException(StatusCodes.Status400BadRequest, "Compressed chunk data is invalid.");
+            throw new DriveException(StatusCodes.Status400BadRequest, "Compressed chunk data is invalid.");
         }
         catch
         {
@@ -209,31 +253,23 @@ internal sealed class UploadManager
         }
     }
 
-    public async Task<UploadCompleteResult> CompleteAsync(Room room, Guid uploadId)
+    public async Task<UploadCompleteResult> CompleteAsync(DriveStore drive, Guid uploadId)
     {
-        var session = Find(room, uploadId);
+        var session = Find(uploadId);
         await session.Gate.WaitAsync();
         try
         {
             if (session.IsExpired)
-                throw new UploadException(StatusCodes.Status410Gone, "The upload session has expired.");
+                throw new DriveException(StatusCodes.Status410Gone, "The upload session has expired.");
 
             // Another upload may have completed while this session was in flight. Reuse the
-            // existing item instead of adding a duplicate room record.
-            if (room.FindByHash(session.Sha256) is { Kind: "file", Transport: "中继" } existing &&
+            // existing item instead of adding a duplicate drive record.
+            if (drive.FindByHash(session.Sha256, session.ParentId) is { Kind: "file", Transport: "中继" } existing &&
                 existing.Size == session.Size)
             {
                 RemoveSession(session);
                 return new UploadCompleteResult(existing, true);
             }
-
-            // The current session's reserved bytes are already part of ActiveBytes; subtract
-            // them before adding the completed file, otherwise an upload near the quota would
-            // be rejected against itself.
-            var otherActiveBytes = ActiveBytes(room.Id) - session.Size;
-            if (room.UsedBytes + otherActiveBytes + session.Size > _roomQuotaBytes)
-                throw new UploadException(StatusCodes.Status507InsufficientStorage,
-                    "The room quota would be exceeded by this file.");
 
             for (var index = 0; index < session.TotalChunks; index++)
             {
@@ -242,7 +278,7 @@ internal sealed class UploadManager
                     : session.ChunkSize;
                 var path = session.ChunkPath(index);
                 if (!File.Exists(path) || new FileInfo(path).Length != expected)
-                    throw new UploadException(StatusCodes.Status409Conflict, "The upload is not complete.");
+                    throw new DriveException(StatusCodes.Status409Conflict, "The upload is not complete.");
             }
 
             var itemId = Guid.NewGuid();
@@ -271,16 +307,19 @@ internal sealed class UploadManager
                 }
 
                 if (!string.Equals(hash, session.Sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new UploadException(StatusCodes.Status409Conflict, "The completed file SHA-256 does not match.");
+                    throw new DriveException(StatusCodes.Status409Conflict, "The completed file SHA-256 does not match.");
                 File.Move(temporaryPath, finalPath, overwrite: false);
 
                 var item = new TransferItem(itemId, "file", session.Sender, null, session.FileName, session.Size,
-                    DateTimeOffset.UtcNow, "已传至服务器", "中继", hash);
-                if (!room.TryAdd(item))
+                    DateTimeOffset.UtcNow, "已传至服务器", "中继", hash, ParentId: session.ParentId);
+                try
+                {
+                    drive.Add(item);
+                }
+                catch
                 {
                     TryDelete(finalPath);
-                    throw new UploadException(StatusCodes.Status507InsufficientStorage,
-                        "The room quota would be exceeded by this file.");
+                    throw;
                 }
 
                 RemoveSession(session);
@@ -300,9 +339,9 @@ internal sealed class UploadManager
         }
     }
 
-    public bool Cancel(Room room, Guid uploadId)
+    public bool Cancel(Guid uploadId)
     {
-        if (!_sessions.TryGetValue(uploadId, out var session) || session.RoomId != room.Id) return false;
+        if (!_sessions.TryGetValue(uploadId, out var session)) return false;
         RemoveSession(session);
         return true;
     }
@@ -318,29 +357,29 @@ internal sealed class UploadManager
         return removed;
     }
 
-    private UploadSession Find(Room room, Guid uploadId)
+    private UploadSession Find(Guid uploadId)
     {
-        if (!_sessions.TryGetValue(uploadId, out var session) || session.RoomId != room.Id)
-            throw new UploadException(StatusCodes.Status404NotFound, "Upload session was not found.");
+        if (!_sessions.TryGetValue(uploadId, out var session))
+            throw new DriveException(StatusCodes.Status404NotFound, "Upload session was not found.");
         if (session.IsExpired)
-            throw new UploadException(StatusCodes.Status410Gone, "The upload session has expired.");
+            throw new DriveException(StatusCodes.Status410Gone, "The upload session has expired.");
         return session;
     }
 
-    private void EnsureCapacity(Room room, long size)
+    private void EnsureCapacity(DriveStore drive, long size)
     {
-        if (room.UsedBytes + ActiveBytes(room.Id) + size > _roomQuotaBytes)
-            throw new UploadException(StatusCodes.Status507InsufficientStorage,
-                "The room quota would be exceeded by this upload.");
+        if (size > _quotaBytes - drive.UsedBytes - ActiveBytes)
+            throw new DriveException(StatusCodes.Status507InsufficientStorage,
+                "网盘剩余容量不足，请先删除一些文件。");
         try
         {
             var root = Path.GetPathRoot(Path.GetFullPath(_storage));
             if (root is { Length: > 0 })
             {
                 var available = new DriveInfo(root).AvailableFreeSpace;
-                if (available < _minFreeBytes + size)
-                    throw new UploadException(StatusCodes.Status507InsufficientStorage,
-                        "The server does not have enough free disk space.");
+                if (available - _minFreeBytes < size)
+                    throw new DriveException(StatusCodes.Status507InsufficientStorage,
+                        "服务器剩余磁盘空间不足。");
             }
         }
         catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException)
@@ -351,7 +390,7 @@ internal sealed class UploadManager
 
     private UploadSessionInfo ToInfo(UploadSession session) =>
         new(session.Id, session.FileName, session.Size, session.Sha256, session.ChunkSize, session.TotalChunks,
-            session.UploadedBytes(), session.UploadedChunks(), session.ExpiresAt);
+            session.UploadedBytes(), session.UploadedChunks(), session.ExpiresAt, ParentId: session.ParentId);
 
     private void Load()
     {
@@ -367,7 +406,7 @@ internal sealed class UploadManager
                 var session = new UploadSession
                 {
                     Id = metadata.UploadId,
-                    RoomId = metadata.RoomId,
+                    ParentId = metadata.ParentId,
                     Sender = metadata.Sender ?? string.Empty,
                     FileName = metadata.FileName,
                     Size = metadata.Size,
@@ -394,8 +433,8 @@ internal sealed class UploadManager
 
     private void SaveMetadata(UploadSession session)
     {
-        var metadata = new UploadSessionMetadata(session.Id, session.RoomId, session.Sender, session.FileName, session.Size,
-            session.Sha256, session.ChunkSize, session.TotalChunks, session.CreatedAt, session.ExpiresAt);
+        var metadata = new UploadSessionMetadata(session.Id, session.Sender, session.FileName, session.Size,
+            session.Sha256, session.ChunkSize, session.TotalChunks, session.CreatedAt, session.ExpiresAt, session.ParentId);
         var path = Path.Combine(session.Directory, "session.json");
         var temporary = path + ".tmp";
         lock (session.MetadataGate)
@@ -438,7 +477,7 @@ internal sealed class UploadManager
 internal sealed class UploadSession
 {
     public Guid Id { get; init; }
-    public string RoomId { get; init; } = string.Empty;
+    public Guid? ParentId { get; init; }
     public string Sender { get; init; } = string.Empty;
     public string FileName { get; init; } = string.Empty;
     public long Size { get; init; }
@@ -482,7 +521,6 @@ internal sealed class UploadSession
 
 internal sealed record UploadSessionMetadata(
     Guid UploadId,
-    string RoomId,
     string? Sender,
     string FileName,
     long Size,
@@ -490,4 +528,5 @@ internal sealed record UploadSessionMetadata(
     int ChunkSize,
     int TotalChunks,
     DateTimeOffset CreatedAt,
-    DateTimeOffset ExpiresAt);
+    DateTimeOffset ExpiresAt,
+    Guid? ParentId);

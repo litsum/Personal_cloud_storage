@@ -3,6 +3,7 @@
 **/storage/
 .vs/
 deploy/
+release/
 
 # Local test/verification scratch data and logs
 .tmp*
@@ -14,3 +15,10 @@ TestResults/
 # Binary artifacts kept outside source control
 /Screenshot_*.jpg
 /*.pdf
+
+# Private drive data when STORAGE_DIR points inside the checkout
+**/drive/password.json*
+**/drive/.lock
+**/drive/items.json*
+**/drive/uploads/
+**/drive/????????????????????????????????

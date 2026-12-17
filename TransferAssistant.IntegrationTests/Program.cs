@@ -2,575 +2,309 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using TransferAssistant.Core;
+using System.Text.Json.Nodes;
 
-if (args is ["remote", var address])
-{
-    using var remote = new RelayClient(address, TransferIdentity.GenerateKey(), "remote-smoke", ServerDefaults.CertificateSha256);
-    using var remoteEventsStop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    var receivedEvents = 0;
-    var remoteWatch = remote.WatchAsync(() =>
-    {
-        if (Interlocked.Increment(ref receivedEvents) == 1) ready.TrySetResult();
-        else changed.TrySetResult();
-        return Task.CompletedTask;
-    }, remoteEventsStop.Token);
-    await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
-    var sent = await remote.SendTextAsync("远程测试\n<br> 保留原文");
-    await changed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-    remoteEventsStop.Cancel();
-    await remoteWatch;
-    var received = (await remote.GetItemsAsync()).Single(item => item.Id == sent.Id);
-    Check(received.Text == sent.Text, "Remote text changed during transfer");
-    var remoteSource = Path.Combine(Path.GetTempPath(), "transfer-remote-" + Guid.NewGuid().ToString("N"));
-    var remoteTarget = remoteSource + ".received";
-    try
-    {
-        var content = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19)).ToArray();
-        await File.WriteAllBytesAsync(remoteSource, content);
-        var uploaded = await remote.SendFileAsync(remoteSource);
-        await remote.DownloadAsync(uploaded.Id, remoteTarget);
-        Check(content.SequenceEqual(await File.ReadAllBytesAsync(remoteTarget)), "Remote file changed during transfer");
-        Console.WriteLine("PASS remote pinned HTTPS, event push, exact text and binary file transfer");
-    }
-    finally
-    {
-        if (File.Exists(remoteSource)) File.Delete(remoteSource);
-        if (File.Exists(remoteTarget)) File.Delete(remoteTarget);
-    }
-    return;
-}
-
-Check(TransferIdentity.KeyDigest(" a ") != TransferIdentity.KeyDigest("a"), "Key whitespace was changed");
-var settingsDirectory = Path.Combine(Path.GetTempPath(), "transfer-settings-" + Guid.NewGuid().ToString("N"));
-var settingsPath = Path.Combine(settingsDirectory, "settings.json");
+var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
+var server = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..",
+    "TransferAssistant.Server", "bin", configuration, "net8.0", "TransferAssistant.Server.dll"));
+var root = Path.Combine(AppContext.BaseDirectory, "test-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(root);
+var drive = Path.Combine(root, "drive");
+var password = " 密码 " + Guid.NewGuid().ToString("N") + " ";
+var legacy = Path.Combine(root, new string('A', 64) + ".json");
+File.WriteAllText(legacy, "legacy");
+Process? process = null;
 try
 {
-    var settings = new ClientSettingsStore(settingsPath);
-    settings.Save(new ClientSettings("https://example.test", "云", true));
-    Check(new ClientSettingsStore(settingsPath).Load() is { Url: "https://example.test", SavedKey: "云", RememberLogin: true }, "Saved login was not restored");
-    settings.Save(new ClientSettings("https://example.test", null, false));
-    Check(settings.Load() is { SavedKey: null, RememberLogin: false }, "Temporary mode retained the key");
-    File.WriteAllText(settingsPath, "{\"Url\":\"http://127.0.0.1:5077\"}");
-    Check(settings.Load() is { Url: "http://127.0.0.1:5077", SavedKey: null }, "Existing server settings did not migrate");
-    Console.WriteLine("PASS custom key and saved or temporary session settings");
-}
-finally { if (Directory.Exists(settingsDirectory)) Directory.Delete(settingsDirectory, true); }
+    using var client = await Start(password);
+    var url = client.BaseAddress!;
+    using var stranger = Browser(url);
+    Check((await client.GetStringAsync("/")).Contains("枫屿网盘"), "web root");
+    foreach (var path in new[] { "healthz", "readyz", "app.js", "coast.svg", "style.css", "logo.svg" })
+        await Status(await client.GetAsync(path), 200);
+    await Status(await client.GetAsync("storage/drive/password.json"), 404);
+    Check(!File.ReadAllText(Path.Combine(drive, "password.json")).Contains(password.Trim().Split(' ')[^1]), "plaintext password on disk");
+    stranger.DefaultRequestHeaders.Add("X-Transfer-Key", new string('B', 64));
+    foreach (var path in new[] { "items", "events", "v2/capabilities", "files/" + Guid.NewGuid() })
+        await Status(await stranger.GetAsync("api/" + path), 401);
+    await Status(await stranger.PostAsJsonAsync("api/text", new { text = "unauthorized" }), 401);
+    await Status(await stranger.PostAsJsonAsync("api/folders", new { name = "unauthorized" }), 401);
+    await Status(await stranger.PostAsJsonAsync("api/items/move", new { }), 401);
+    await Status(await client.PostAsJsonAsync("api/login", new { password = password.Trim() }), 401);
+    var session = await Login(client, password);
+    client.DefaultRequestHeaders.Remove("X-Drive");
+    await Status(await client.PostAsJsonAsync("api/text", new { text = "form" }), 403);
+    await Status(await client.PostAsJsonAsync("api/folders", new { name = "form" }), 403);
+    client.DefaultRequestHeaders.Add("X-Drive", "1");
+    Console.WriteLine("PASS assets, probes, protected endpoints, password and request checks");
 
-// The tests always run against the Debug server build, even when the tests themselves run
-// in Release; building it is documented in AGENTS.md.
-var serverDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "TransferAssistant.Server", "bin", "Debug", "net8.0", "TransferAssistant.Server.dll"));
-if (!File.Exists(serverDll)) throw new Exception($"The Debug server has not been built: {serverDll}");
-var dotnetHost = ResolveDotnetHost();
-var baseUrl = "http://127.0.0.1:5089/";
-var temp = Path.Combine(Path.GetTempPath(), "transfer-assistant-test-" + Guid.NewGuid().ToString("N"));
-Directory.CreateDirectory(temp);
-var storage = Path.Combine(temp, "storage");
-var serverLog = new StringBuilder();
-var serverLogGate = new object();
-using var health = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(3) };
-Process? server = null;
-Process? restarted = null;
-try
-{
-    EnsureTestPortIsFree();
-    // Launch from outside the repository on purpose: the server must not depend on the cwd.
-    server = StartServer(dotnetHost, serverDll, baseUrl, storage, temp, serverLog, serverLogGate);
-    await WaitForHealthyAsync(health, () => server, serverLog, serverLogGate);
-    Console.WriteLine("PASS server started and /healthz reported ok");
+    using var receiver = Browser(url);
+    await Login(receiver, password);
+    using var subscription = await receiver.GetStreamAsync("api/events");
+    using var feed = new StreamReader(subscription);
+    Check(await Line() == "data: ready" && await Line() == "", "SSE ready");
+    var original = " \t中文 <br> <p>字面 HTML</p>\r\n换行\n" + new string('字', 302) + "🌊  ";
+    var note = await Json(await client.PostAsJsonAsync("api/text", new { text = original }));
+    var textId = note.GetProperty("id").GetGuid();
+    Check(await Line() == "data: changed", "SSE notification");
+    Check(note.GetProperty("truncated").GetBoolean(), "text preview");
+    Check(await receiver.GetStringAsync("api/text/" + textId) == original, "text round trip");
+    await Status(await stranger.GetAsync("api/text/" + textId), 401);
+    await Status(await client.PostAsJsonAsync("api/text", new { text = "" }), 400);
+    await Status(await client.PostAsJsonAsync("api/text", new { text = new string('a', 1_000_001) }), 400);
+    Console.WriteLine("PASS event stream, exact UTF-8 text and size validation");
 
-    using (var probe = await health.GetAsync("healthz"))
+    var bytes = RandomNumberGenerator.GetBytes(32 * 1024 * 1024);
+    var file = await Json(await client.PostAsync("api/files?name=" + Uri.EscapeDataString("日记 #1.bin"), new ByteArrayContent(bytes)));
+    var fileId = file.GetProperty("id").GetGuid();
+    var link = "api/files/" + fileId;
+    Check(file.GetProperty("sha256").GetString() == Hash(bytes), "checksum");
+    Check(bytes.SequenceEqual(await receiver.GetByteArrayAsync(link)), "large file round trip");
+    using var partialRequest = new HttpRequestMessage(HttpMethod.Get, link);
+    partialRequest.Headers.Range = new(235, 263);
+    using var partial = await receiver.SendAsync(partialRequest);
+    Check(partial.StatusCode == HttpStatusCode.PartialContent &&
+          (await partial.Content.ReadAsByteArrayAsync()).SequenceEqual(bytes[235..264]), "range download");
+    await Status(await stranger.GetAsync(link), 401);
+    await Status(await stranger.DeleteAsync("api/items/" + fileId), 401);
+    await Status(await client.GetAsync(link + "/preview"), 415);
+    await Status(await client.PatchAsJsonAsync(link, new { name = "../file" }), 400);
+    await Status(await client.PatchAsJsonAsync(link, new { name = "新名字.bin" }), 204);
+    await Status(await client.PostAsync("api/files?name=over", new ByteArrayContent(new byte[bytes.Length+1])), 413);
+    await Status(await client.PostAsync("api/files?name=full", new ByteArrayContent(new byte[7 * 1024 * 1024])), 507);
+    await Status(await client.PostAsync("api/files?name=empty", new ByteArrayContent([])), 200);
+    Console.WriteLine("PASS file bytes, hash, range, limits, rename, empty files and quota");
+
+    async Task<Guid> Folder(string name, Guid? parentId = null)
     {
-        Check(probe.StatusCode == HttpStatusCode.OK, $"/healthz returned HTTP {(int)probe.StatusCode} without a key");
-        using var document = JsonDocument.Parse(await probe.Content.ReadAsStringAsync());
-        Check(document.RootElement.TryGetProperty("status", out var status) && status.GetString() == "ok", "/healthz did not report status ok");
+        var folder = await Json(await client.PostAsJsonAsync("api/folders", new { name, parentId }));
+        Check(folder.GetProperty("kind").GetString() == "folder" && folder.GetProperty("size").GetInt64() == 0, "folder type");
+        var id = folder.GetProperty("id").GetGuid();
+        Check(!File.Exists(Path.Combine(drive, id.ToString("N"))), "unexpected folder payload");
+        return id;
     }
-    using (var probe = await health.GetAsync("readyz"))
-        Check(probe.StatusCode == HttpStatusCode.OK, $"/readyz returned HTTP {(int)probe.StatusCode} without a key");
-    Console.WriteLine("PASS health and readiness probes are reachable without a key");
+    var used = (await Json(await client.GetAsync("api/items"))).GetProperty("usedBytes").GetInt64();
+    var parent = await Folder("旅行");
+    var child = await Folder("照片", parent);
+    var sibling = await Folder("照片");
+    foreach (var name in new[] { "", "   ", " . ", "..", "a/b", "a\\b", new string('x',256) })
+        await Status(await client.PostAsJsonAsync("api/folders", new { name }), 400);
+    await Status(await client.PostAsJsonAsync("api/folders", new { name = " 照片 ", parentId = parent }), 409);
+    await Status(await client.PostAsJsonAsync("api/folders", new { name = "x", parentId = fileId }), 404);
+    await Status(await client.PatchAsJsonAsync("api/folders/" + parent, new { name = "照片" }), 409);
+    await Status(await client.PatchAsJsonAsync("api/folders/" + parent, new { name = "冬日旅行" }), 204);
+    await Status(await client.PatchAsJsonAsync("api/folders/" + fileId, new { name = "x" }), 404);
+    await Status(await client.PatchAsJsonAsync("api/files/" + child, new { name = "x" }), 404);
+    await Status(await client.GetAsync("api/files/" + child), 404);
+    await Status(await client.PostAsync("api/files?name=x&parentId=" + fileId, new ByteArrayContent([1])), 404);
+    await Status(await client.PostAsync("api/files?name=x&parentId=bad", new ByteArrayContent([1])), 400);
+    await Status(await client.DeleteAsync("api/items/" + parent), 409);
+    await Status(await client.PostAsJsonAsync("api/items/move", new { ids = new[] { parent }, parentId = child }), 409);
+    await Status(await client.PostAsJsonAsync("api/items/move", new { ids = new[] { textId }, parentId = parent }), 400);
+    await Status(await client.PostAsJsonAsync("api/items/move", new { ids = new[] { sibling, fileId }, parentId = parent }), 409);
+    await Status(await client.PostAsJsonAsync("api/items/move", new { ids = new[] { fileId }, parentId = child }), 204);
+    await Status(await client.PostAsJsonAsync("api/items/move", new { ids = new[] { fileId }, parentId = (Guid?)null }), 204);
+    await Status(await client.DeleteAsync("api/items/" + sibling), 204);
+    await Status(await client.PostAsync("api/files?name=x&parentId=" + sibling, new ByteArrayContent([1])), 404);
+    Check((await Json(await client.GetAsync("api/items"))).GetProperty("usedBytes").GetInt64() == used, "folder quota");
+    var nested = await Json(await client.PostAsync("api/files?name=nested.txt&parentId=" + child, new ByteArrayContent([1,2,3])));
+    var nestedId = nested.GetProperty("id").GetGuid();
+    Check(nested.GetProperty("parentId").GetGuid() == child, "streamed folder target");
+    await Status(await client.DeleteAsync("api/items/" + child), 409);
+    Console.WriteLine("PASS nested folders, validation, moves, rename, empty-only deletion and streaming destination");
 
-    using var raw = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(60) };
-    await ExpectUnauthorizedAsync(raw, "api/items", null);
-    await ExpectUnauthorizedAsync(raw, "api/items", new string('z', 64));
-    await ExpectUnauthorizedAsync(raw, "api/items", new string('a', 63));
-    Console.WriteLine("PASS /api requests without a valid key are rejected");
+    var chunk = RandomNumberGenerator.GetBytes(8192);
+    var init = new { fileName = "分块.png", size = chunk.Length, sha256 = Hash(chunk), parentId = child };
+    var upload = await Json(await client.PostAsJsonAsync("api/v2/uploads", init));
+    var uploadPath = "api/v2/uploads/" + upload.GetProperty("uploadId").GetGuid();
+    var rootInit = new { init.fileName, init.size, init.sha256 };
+    var rootUpload = await Json(await client.PostAsJsonAsync("api/v2/uploads", rootInit));
+    var rootPath = "api/v2/uploads/" + rootUpload.GetProperty("uploadId").GetGuid();
+    Check(rootPath != uploadPath, "session leaked into another folder");
+    await Status(await client.DeleteAsync(rootPath), 204);
+    var transient = await Folder("临时");
+    var stale = await Json(await client.PostAsJsonAsync("api/v2/uploads", new { init.fileName, init.size, init.sha256, parentId = transient }));
+    var stalePath = "api/v2/uploads/" + stale.GetProperty("uploadId").GetGuid();
+    await Status(await client.DeleteAsync("api/items/" + transient), 204);
+    await Status(await client.PostAsync(stalePath + "/complete", null), 404);
+    await Status(await client.DeleteAsync(stalePath), 204);
+    await Status(await client.PostAsync(uploadPath + "/complete", null), 409);
+    using var bad = new ByteArrayContent(chunk);
+    bad.Headers.Add("X-Chunk-Sha256", Hash([]));
+    await Status(await client.PutAsync(uploadPath + "/chunks/0", bad), 400);
+    using var compressed = new MemoryStream();
+    using (var gzip = new GZipStream(compressed, CompressionMode.Compress, true)) gzip.Write(chunk);
+    using var good = new ByteArrayContent(compressed.ToArray());
+    good.Headers.ContentEncoding.Add("gzip");
+    good.Headers.Add("X-Chunk-Sha256", Hash(chunk));
+    await Status(await client.PutAsync(uploadPath + "/chunks/0", good), 200);
+    await Status(await stranger.GetAsync(uploadPath), 401);
+    await Status(await client.PostAsync("api/logout", null), 204);
+    stranger.DefaultRequestHeaders.Add("Cookie", session);
+    await Status(await stranger.GetAsync(link), 401);
+    await Status(await client.GetAsync("api/items"), 401);
+    var otherSession = await Login(receiver, password);
+    Console.WriteLine("PASS gzip, bad checksum, incomplete upload and revoked login");
 
-    var key = "云";
-    using var sender = new RelayClient(baseUrl, key, "sender");
-    using var receiver = new RelayClient(baseUrl, key, "receiver");
-    using var stranger = new RelayClient(baseUrl, "a", "stranger");
+    Stop();
+    // Simulate an index from before ParentId existed alongside newly created folders.
+    var indexPath = Path.Combine(drive, "items.json");
+    var oldIndex = JsonNode.Parse(File.ReadAllText(indexPath))!.AsArray();
+    foreach (var entry in oldIndex.OfType<JsonObject>())
+        if (entry["ParentId"] is null) entry.Remove("ParentId");
+    File.WriteAllText(indexPath, oldIndex.ToJsonString());
+    using var restored = await Start(null);
+    restored.DefaultRequestHeaders.Add("Cookie", otherSession);
+    await Status(await restored.GetAsync(link), 401);
+    restored.DefaultRequestHeaders.Remove("Cookie");
+    await Login(restored, password);
+    Check(await restored.GetStringAsync("api/text/" + textId) == original, "text persistence");
+    using var download = await restored.GetAsync(link);
+    Check(download.Content.Headers.ContentDisposition?.FileNameStar == "新名字.bin", "rename persistence");
+    Check(bytes.SequenceEqual(await download.Content.ReadAsByteArrayAsync()), "file persistence");
+    Check((await Json(await restored.GetAsync(uploadPath))).GetProperty("uploadedBytes").GetInt64() == chunk.Length, "chunk restore");
+    var finished = await Json(await restored.PostAsync(uploadPath + "/complete", null));
+    var image = finished.GetProperty("item").GetProperty("id").GetGuid();
+    Check(finished.GetProperty("item").GetProperty("parentId").GetGuid() == child, "chunk folder persistence");
+    Check(chunk.SequenceEqual(await restored.GetByteArrayAsync("api/files/" + image + "/preview")), "preview payload");
+    Check((await Json(await restored.PostAsJsonAsync("api/v2/uploads", init))).GetProperty("deduplicated").GetBoolean(), "dedup");
+    var independent = await Json(await restored.PostAsJsonAsync("api/v2/uploads", rootInit));
+    Check(!independent.GetProperty("deduplicated").GetBoolean(), "cross-folder dedup");
+    await Status(await restored.DeleteAsync("api/v2/uploads/" + independent.GetProperty("uploadId").GetGuid()), 204);
+    var items = (await Json(await restored.GetAsync("api/items"))).GetProperty("items").EnumerateArray()
+        .ToDictionary(item => item.GetProperty("id").GetGuid());
+    Check(items[parent].GetProperty("fileName").GetString() == "冬日旅行" &&
+        items[child].GetProperty("parentId").GetGuid() == parent &&
+        items[nestedId].GetProperty("parentId").GetGuid() == child &&
+        items[fileId].GetProperty("parentId").ValueKind == JsonValueKind.Null, "legacy root and folder persistence");
+    await Status(await restored.PostAsJsonAsync("api/items/move", new { ids = new[] { image }, parentId = (Guid?)null }), 204);
+    foreach (var id in new[] { nestedId, child, parent })
+        await Status(await restored.DeleteAsync("api/items/" + id), 204);
+    Console.WriteLine("PASS restart, expired cookies, persistent login hash, saved data and chunk resume");
 
-    using var eventsStop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-    var notified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    var eventCount = 0;
-    var watching = receiver.WatchAsync(() =>
+    for (var i = 0; i < 201; i++)
+        await Status(await restored.PostAsJsonAsync("api/text", new { text = "文本 " + i }), 200);
+    var snapshot = await Json(await restored.GetAsync("api/items"));
+    Check(snapshot.GetProperty("items").GetArrayLength() == 205, "unexpected history eviction");
+    foreach (var id in new[] { fileId, textId, image })
     {
-        if (Interlocked.Increment(ref eventCount) >= 2) notified.TrySetResult();
-        return Task.CompletedTask;
-    }, eventsStop.Token);
-    await Task.Delay(300);
-
-    var originalText = "第一行\n第二行\r\n<br> & <script>\t末尾  ";
-    var text = await sender.SendTextAsync(originalText);
-    await notified.Task.WaitAsync(TimeSpan.FromSeconds(5));
-    eventsStop.Cancel();
-    await watching;
-    Console.WriteLine("PASS server event push");
-    Check((await receiver.GetItemsAsync()).Single().Text == originalText, "Text changed during transfer");
-    Check((await stranger.GetItemsAsync()).Count == 0, "Another key can see this room");
-
-    var source = Path.Combine(temp, "sample.bin");
-    var target = Path.Combine(temp, "received.bin");
-    var bytes = Enumerable.Range(0, 100_000).Select(i => (byte)(i * 71)).ToArray();
-    await File.WriteAllBytesAsync(source, bytes);
-    var file = await sender.SendFileAsync(source);
-    Check(file.Status == "已传至服务器" && file.Transport == "中继", "Upload status is incorrect");
-    await receiver.DownloadAsync(file.Id, target);
-    Check(bytes.SequenceEqual(await File.ReadAllBytesAsync(target)), "Downloaded bytes differ");
-    Check((await sender.GetItemsAsync()).Single(item => item.Id == file.Id).Status == "已接收", "Receive status is missing");
-    Console.WriteLine("PASS relay text, binary file, key isolation, receive status");
-
-    // Kestrel's default 30,000,000-byte body limit used to reject this before the handler ran.
-    var largeBytes = CreateDeterministicBytes(32 * 1024 * 1024, 0x9E3779B9u);
-    var largeHash = Convert.ToHexString(SHA256.HashData(largeBytes));
-    var largeSource = Path.Combine(temp, "large-32-mib.bin");
-    var largeTarget = Path.Combine(temp, "large-32-mib.received.bin");
-    await File.WriteAllBytesAsync(largeSource, largeBytes);
-    var large = await sender.SendFileAsync(largeSource);
-    Check(large.Size == largeBytes.Length, "Large upload size is wrong");
-    Check(string.Equals(large.Sha256, largeHash, StringComparison.OrdinalIgnoreCase), "Large upload SHA-256 is wrong");
-    await receiver.DownloadAsync(large.Id, largeTarget);
-    Check(new FileInfo(largeTarget).Length == largeBytes.Length, "Large download size is wrong");
-    await using (var downloaded = File.OpenRead(largeTarget))
-        Check(string.Equals(Convert.ToHexString(await SHA256.HashDataAsync(downloaded)), largeHash, StringComparison.OrdinalIgnoreCase), "Large download SHA-256 is wrong");
-    Check((await sender.GetItemsAsync()).Single(item => item.Id == large.Id).Status == "已接收", "Large file receive status is missing");
-    Console.WriteLine("PASS 32 MiB relay upload and download with SHA-256");
-    File.Delete(largeSource);
-    File.Delete(largeTarget);
-
-    // v2 protocol: gzip chunk transport, resumable status, complete, server-side dedup,
-    // and a client download resumed from a stable .partial sidecar.
-    var v2Key = TransferIdentity.GenerateKey();
-    using var v2Http = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(60) };
-    v2Http.DefaultRequestHeaders.Add("X-Transfer-Key", TransferIdentity.KeyDigest(v2Key));
-    v2Http.DefaultRequestHeaders.Add("X-Device-Id", "v2-sender");
-    using (var capabilitiesResponse = await v2Http.GetAsync("api/v2/capabilities"))
-    {
-        capabilitiesResponse.EnsureSuccessStatusCode();
-        var capabilities = await capabilitiesResponse.Content.ReadFromJsonAsync<ServerCapabilities>();
-        Check(capabilities is { ApiVersion: 2, ChunkedUpload: true, Compression: true, Deduplication: true },
-            "v2 capabilities do not advertise chunked upload, compression and deduplication");
+        await Status(await restored.DeleteAsync("api/items/" + id), 204);
+        Check(!File.Exists(Path.Combine(drive, id.ToString("N"))), "payload remained after deletion");
+        await Status(await restored.DeleteAsync("api/items/" + id), 404);
     }
+    await Status(await restored.GetAsync(link), 404);
+    await Status(await restored.GetAsync("api/text/" + textId), 404);
+    Check((await Json(await restored.GetAsync("api/items"))).GetProperty("usedBytes").GetInt64() < 4096, "quota not released");
+    Check(File.ReadAllText(legacy) == "legacy", "legacy metadata modified");
+    Console.WriteLine("PASS retention beyond 200 items, payload deletion, quota release and old data isolation");
 
-    var v2Bytes = CreateDeterministicBytes(9 * 1024 * 1024 + 123, 0x51ED270Bu);
-    var v2Hash = Convert.ToHexString(SHA256.HashData(v2Bytes));
-    using var v2Init = await v2Http.PostAsJsonAsync("api/v2/uploads",
-        new UploadInitRequest("v2-source.bin", v2Bytes.Length, v2Hash));
-    v2Init.EnsureSuccessStatusCode();
-    var v2Session = await v2Init.Content.ReadFromJsonAsync<UploadSessionInfo>()
-        ?? throw new Exception("v2 init returned no session");
-    Check(v2Session.TotalChunks == 3 && v2Session.ChunkSize == 4 * 1024 * 1024,
-        "v2 init returned an unexpected chunk layout");
+    Stop();
+    var replacement = Guid.NewGuid().ToString();
+    using var reset = Launch(replacement, reset: true);
+    await reset.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    Check(reset.ExitCode == 0, "reset command");
+    using var changed = await Start(null, defaultQuota: true);
+    await Status(await changed.PostAsJsonAsync("api/login", new { password }), 401);
+    await Login(changed, replacement);
+    Check((await Json(await changed.GetAsync("api/items"))).GetProperty("quotaBytes").GetInt64() == 10L * 1024 * 1024 * 1024,
+        "default quota");
+    Check((await Json(await changed.GetAsync("api/items"))).GetProperty("items").GetArrayLength() == 202, "password change lost files");
+    for (var i = 0; i < 8; i++)
+        await Status(await changed.PostAsJsonAsync("api/login", new { password = "wrong" }), 401);
+    await Status(await changed.PostAsJsonAsync("api/login", new { password = "wrong" }), 429);
+    Console.WriteLine("PASS local password reset, deletion persistence and rate limiting");
 
-    var firstChunk = v2Bytes[..v2Session.ChunkSize];
-    var firstResult = await PutChunkAsync(v2Http, v2Session.UploadId, 0, firstChunk, compress: true);
-    Check(!firstResult.AlreadyPresent, "First v2 chunk was unexpectedly idempotent");
-    using (var statusResponse = await v2Http.GetAsync($"api/v2/uploads/{v2Session.UploadId}"))
-    {
-        statusResponse.EnsureSuccessStatusCode();
-        var status = await statusResponse.Content.ReadFromJsonAsync<UploadSessionInfo>()
-            ?? throw new Exception("v2 status returned no session");
-        Check(status.UploadedChunks.Contains(0), "v2 status did not report the uploaded chunk");
-    }
-    for (var index = 1; index < v2Session.TotalChunks; index++)
-    {
-        var offset = index * v2Session.ChunkSize;
-        var length = Math.Min(v2Session.ChunkSize, v2Bytes.Length - offset);
-        await PutChunkAsync(v2Http, v2Session.UploadId, index, v2Bytes.AsSpan(offset, length).ToArray(), compress: index == 1);
-    }
-    var v2ItemId = Guid.Empty;
-    using (var completeResponse = await v2Http.PostAsJsonAsync(
-        $"api/v2/uploads/{v2Session.UploadId}/complete", new { }))
-    {
-        completeResponse.EnsureSuccessStatusCode();
-        var completed = await completeResponse.Content.ReadFromJsonAsync<UploadCompleteResult>()
-            ?? throw new Exception("v2 complete returned no item");
-        v2ItemId = completed.Item.Id;
-        Check(completed.Item.Size == v2Bytes.Length, "v2 completed file size is wrong");
-        Check(completed.Item.Sender == "v2-sender", "v2 completed item lost its sender");
-        Check(string.Equals(completed.Item.Sha256, v2Hash, StringComparison.OrdinalIgnoreCase),
-            "v2 completed file hash is wrong");
-
-        using var dedupResponse = await v2Http.PostAsJsonAsync("api/v2/uploads",
-            new UploadInitRequest("v2-source.bin", v2Bytes.Length, v2Hash));
-        dedupResponse.EnsureSuccessStatusCode();
-        var dedup = await dedupResponse.Content.ReadFromJsonAsync<UploadSessionInfo>()
-            ?? throw new Exception("v2 dedup returned no session");
-        Check(dedup.Deduplicated && dedup.Item?.Id == completed.Item.Id,
-            "v2 dedup did not return the existing item");
-    }
-    Console.WriteLine("PASS v2 gzip chunks, resume status, completion and server dedup");
-
-    var v2Target = Path.Combine(temp, "v2-resume.received.bin");
-    var v2Partial = v2Target + ".partial";
-    var v2State = v2Partial + ".json";
-    const int resumeOffset = 1024 * 1024;
-    await File.WriteAllBytesAsync(v2Partial, v2Bytes[..resumeOffset]);
-    await File.WriteAllTextAsync(v2State, JsonSerializer.Serialize(new
-    {
-        Id = v2ItemId,
-        Sha256 = v2Hash,
-        Size = v2Bytes.Length
-    }));
-    using (var v2Downloader = new RelayClient(baseUrl, v2Key, "v2-downloader"))
-    {
-        var v2Items = await v2Downloader.GetItemsAsync();
-        var v2Item = v2Items.Single(item => item.Sha256 == v2Hash);
-        await v2Downloader.DownloadAsync(v2Item.Id, v2Target, expectedSha256: v2Hash, expectedSize: v2Bytes.Length);
-    }
-    Check(v2Bytes.SequenceEqual(await File.ReadAllBytesAsync(v2Target)), "v2 resumed download bytes differ");
-    Check(!File.Exists(v2Partial) && !File.Exists(v2State), "v2 resumed download left partial files");
-    Console.WriteLine("PASS download resumes from .partial and verifies SHA-256");
-
-    // A separate server exercises quota and TTL cleanup with small, fast settings.
-    var limitedUrl = "http://127.0.0.1:5090/";
-    var limitedStorage = Path.Combine(temp, "limited-storage");
-    using var limitedHealth = new HttpClient { BaseAddress = new Uri(limitedUrl), Timeout = TimeSpan.FromSeconds(3) };
-    Process? limited = null;
-    try
-    {
-        EnsureTestPortIsFree(5090);
-        limited = StartServer(dotnetHost, serverDll, limitedUrl, limitedStorage, temp, serverLog, serverLogGate,
-            new Dictionary<string, string>
-            {
-                ["ROOM_QUOTA_BYTES"] = "1024",
-                ["MIN_FREE_BYTES"] = "0",
-                ["UPLOAD_TTL_SECONDS"] = "5",
-                ["CLEANUP_INTERVAL_SECONDS"] = "5"
-            });
-        await WaitForHealthyAsync(limitedHealth, () => limited, serverLog, serverLogGate);
-        using var limitedHttp = new HttpClient { BaseAddress = new Uri(limitedUrl), Timeout = TimeSpan.FromSeconds(10) };
-        limitedHttp.DefaultRequestHeaders.Add("X-Transfer-Key", TransferIdentity.KeyDigest(TransferIdentity.GenerateKey()));
-        limitedHttp.DefaultRequestHeaders.Add("X-Device-Id", "v2-limited");
-        var tinyHash = Convert.ToHexString(SHA256.HashData(new byte[] { 1 }));
-        using (var tinyResponse = await limitedHttp.PostAsJsonAsync("api/v2/uploads",
-            new UploadInitRequest("tiny.bin", 1, tinyHash)))
-        {
-            tinyResponse.EnsureSuccessStatusCode();
-            var tiny = await tinyResponse.Content.ReadFromJsonAsync<UploadSessionInfo>()
-                ?? throw new Exception("limited init returned no session");
-            await Task.Delay(TimeSpan.FromSeconds(11));
-            using var expired = await limitedHttp.GetAsync($"api/v2/uploads/{tiny.UploadId}");
-            Check((int)expired.StatusCode is 404 or 410, "Expired v2 session was still readable");
-        }
-        using (var quotaResponse = await limitedHttp.PostAsJsonAsync("api/v2/uploads",
-            new UploadInitRequest("too-big.bin", 2048, new string('0', 64))))
-            Check((int)quotaResponse.StatusCode == 507, $"Quota rejection returned HTTP {(int)quotaResponse.StatusCode} instead of 507");
-        Console.WriteLine("PASS v2 quota and TTL cleanup");
-    }
-    finally
-    {
-        StopServer(ref limited);
-        if (Directory.Exists(limitedStorage)) Directory.Delete(limitedStorage, true);
-    }
-
-    var oversizedKey = TransferIdentity.GenerateKey();
-    using (var request = Authenticated(HttpMethod.Get, "api/items", oversizedKey))
-    using (var response = await raw.SendAsync(request))
-    {
-        response.EnsureSuccessStatusCode();
-        Check((await response.Content.ReadFromJsonAsync<List<TransferItem>>()) is { Count: 0 }, "Oversized text room was not empty before the test");
-    }
-    var oversizedPayload = JsonSerializer.Serialize(new TextRequest(new string('x', 1_000_001), "quality-negative"));
-    using (var request = Authenticated(HttpMethod.Post, "api/text", oversizedKey))
-    {
-        request.Content = new StringContent(oversizedPayload, Encoding.UTF8, "application/json");
-        using var response = await raw.SendAsync(request);
-        Check((int)response.StatusCode is 400 or 413, $"Oversized text returned HTTP {(int)response.StatusCode} instead of 400/413");
-    }
-    using (var request = Authenticated(HttpMethod.Get, "api/items", oversizedKey))
-    using (var response = await raw.SendAsync(request))
-    {
-        response.EnsureSuccessStatusCode();
-        Check((await response.Content.ReadFromJsonAsync<List<TransferItem>>()) is { Count: 0 }, "Oversized text was recorded in the room");
-    }
-    Console.WriteLine("PASS text over 1,000,000 characters is rejected without a record");
-
-    var hugeBodyKey = TransferIdentity.GenerateKey();
-    var hugeBodyPayload = JsonSerializer.Serialize(new TextRequest(new string('x', 9 * 1024 * 1024), "quality-huge-body"));
-    using (var request = Authenticated(HttpMethod.Post, "api/text", hugeBodyKey))
-    {
-        request.Content = new StringContent(hugeBodyPayload, Encoding.UTF8, "application/json");
-        using var response = await raw.SendAsync(request);
-        Check((int)response.StatusCode == 413, $"Huge text body returned HTTP {(int)response.StatusCode} instead of 413");
-    }
-    using (var request = Authenticated(HttpMethod.Get, "api/items", hugeBodyKey))
-    using (var response = await raw.SendAsync(request))
-    {
-        response.EnsureSuccessStatusCode();
-        Check((await response.Content.ReadFromJsonAsync<List<TransferItem>>()) is { Count: 0 }, "Huge text body was recorded in the room");
-    }
-    Console.WriteLine("PASS oversized text body is rejected before parsing");
-
-    var hugeDirectKey = TransferIdentity.GenerateKey();
-    var hugeDirectPayload = JsonSerializer.Serialize(new DirectFileRequest(
-        Guid.NewGuid(), new string('x', 2 * 1024 * 1024), 1, new string('0', 64)));
-    using (var request = Authenticated(HttpMethod.Post, "api/direct-files", hugeDirectKey))
-    {
-        request.Content = new StringContent(hugeDirectPayload, Encoding.UTF8, "application/json");
-        using var response = await raw.SendAsync(request);
-        Check((int)response.StatusCode == 413, $"Huge direct-file body returned HTTP {(int)response.StatusCode} instead of 413");
-    }
-    using (var request = Authenticated(HttpMethod.Get, "api/items", hugeDirectKey))
-    using (var response = await raw.SendAsync(request))
-    {
-        response.EnsureSuccessStatusCode();
-        Check((await response.Content.ReadFromJsonAsync<List<TransferItem>>()) is { Count: 0 }, "Huge direct-file body was recorded in the room");
-    }
-    Console.WriteLine("PASS oversized direct-file body is rejected before parsing");
-
-    using var peerA = new LanPeerService(key, "peer-a");
-    using var peerB = new LanPeerService(key, "peer-b");
-    await Task.Delay(6000);
-    Check(peerA.HasPeers && peerB.HasPeers, "LAN peers were not discovered");
-    var directId = Guid.NewGuid();
-    peerA.Share(directId, source);
-    var direct = await sender.PublishDirectFileAsync(directId, source);
-    var directTarget = Path.Combine(temp, "direct.bin");
-    await peerB.DownloadAsync("peer-a", directId, directTarget, direct.Sha256);
-    await receiver.MarkReceivedAsync(directId);
-    Check(bytes.SequenceEqual(await File.ReadAllBytesAsync(directTarget)), "Direct bytes differ");
-    Check((await sender.GetItemsAsync()).Single(item => item.Id == directId).Status == "已接收", "Direct receive status is missing");
-    Console.WriteLine("PASS LAN discovery, direct file, checksum, receive status");
-
-    try
-    {
-        await peerB.DownloadAsync("peer-a", directId, directTarget, new string('0', 64));
-        throw new Exception("Corrupted checksum was accepted");
-    }
-    catch (InvalidDataException) { }
-    Check(bytes.SequenceEqual(await File.ReadAllBytesAsync(directTarget)), "A failed download changed the existing file");
-    Console.WriteLine("PASS checksum failure leaves target unchanged");
-
-    // Create a room whose metadata is corrupted while the server is stopped. Restarting must
-    // quarantine the file without crashing and start that room empty.
-    var corruptKey = TransferIdentity.GenerateKey();
-    var corruptRoomFile = Path.Combine(storage, TransferIdentity.RoomId(corruptKey) + ".json");
-    using (var corruptSeed = new RelayClient(baseUrl, corruptKey, "corrupt-device"))
-        await corruptSeed.SendTextAsync("损坏前的记录");
-    Check(File.Exists(corruptRoomFile), "Corrupt-room fixture was not written");
-
-    StopServer(ref server);
-    File.WriteAllText(corruptRoomFile, "{ this is not valid json");
-    restarted = StartServer(dotnetHost, serverDll, baseUrl, storage, temp, serverLog, serverLogGate);
-    await WaitForHealthyAsync(health, () => restarted, serverLog, serverLogGate);
-
-    var restored = await sender.GetItemsAsync();
-    Check(restored.Any(item => item.Id == text.Id && item.Text == originalText), "Text history did not survive restart");
-    Check(restored.Any(item => item.Id == file.Id && item.Status == "已接收"), "File status did not survive restart");
-    Console.WriteLine("PASS server restart preserves history and status");
-
-    using (var corrupted = new RelayClient(baseUrl, corruptKey, "corrupt-device"))
-    {
-        Check((await corrupted.GetItemsAsync()).Count == 0, "Corrupted room metadata did not recover as an empty room");
-        Check(!File.Exists(corruptRoomFile), "Corrupted room metadata was not moved aside");
-        var quarantined = Directory.GetFiles(storage, Path.GetFileName(corruptRoomFile) + ".corrupt-*");
-        Check(quarantined.Length == 1, "Corrupted room metadata was not quarantined");
-        Check(File.ReadAllText(quarantined[0]) == "{ this is not valid json", "Quarantined metadata did not preserve the original bytes");
-        var recovered = await corrupted.SendTextAsync("恢复后写入");
-        Check((await corrupted.GetItemsAsync()).Single(item => item.Id == recovered.Id).Text == "恢复后写入", "Corrupted room could not accept a new record");
-    }
-    Console.WriteLine("PASS corrupted room metadata quarantined and recovered");
+    async Task<string?> Line() => await feed.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
 }
 finally
 {
-    StopServer(ref server);
-    StopServer(ref restarted);
-    if (Directory.Exists(temp)) Directory.Delete(temp, true);
+    Stop();
+    Directory.Delete(root, true);
 }
 
-static void EnsureTestPortIsFree(int port = 5089)
+Process Launch(string? initial, bool reset = false, bool defaultQuota = false)
 {
-    try
+    var options = new ProcessStartInfo("dotnet")
     {
-        using var listener = new TcpListener(IPAddress.Loopback, port);
-        listener.Start();
-        listener.Stop();
-    }
-    catch (SocketException exception)
-    {
-        throw new Exception($"TCP port {port} is already in use; stop the other server before running the integration tests.", exception);
-    }
-}
-
-static string ResolveDotnetHost()
-{
-    var processPath = Environment.ProcessPath;
-    if (processPath is not null && Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-        return processPath;
-    var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
-    if (!string.IsNullOrWhiteSpace(dotnetRoot))
-    {
-        var candidate = Path.Combine(dotnetRoot, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
-        if (File.Exists(candidate)) return candidate;
-    }
-    return "dotnet";
-}
-
-static Process StartServer(string dotnetHost, string serverDll, string baseUrl, string storage, string workingDirectory,
-    StringBuilder log, object logGate, Dictionary<string, string>? extraEnvironment = null)
-{
-    var start = new ProcessStartInfo(dotnetHost)
-    {
-        UseShellExecute = false,
-        RedirectStandardOutput = true,
-        RedirectStandardError = true,
-        WorkingDirectory = workingDirectory
+        WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardInput = true
     };
-    start.ArgumentList.Add(serverDll);
-    start.Environment["LISTEN_URL"] = baseUrl.TrimEnd('/');
-    start.Environment["STORAGE_DIR"] = storage;
-    start.Environment.Remove("TLS_CERT_PATH");
-    if (extraEnvironment is not null)
+    options.ArgumentList.Add(server);
+    if (reset) options.ArgumentList.Add("--set-password");
+    options.Environment.Remove("TLS_CERT_PATH");
+    options.Environment.Remove("DRIVE_PASSWORD");
+    if (initial is not null) options.Environment["DRIVE_PASSWORD"] = initial;
+    options.Environment["LISTEN_URL"] = "http://127.0.0.1:0";
+    options.Environment["STORAGE_DIR"] = root;
+    options.Environment["MAX_FILE_BYTES"] = (32 * 1024 * 1024).ToString();
+    if (defaultQuota) options.Environment.Remove("ROOM_QUOTA_BYTES");
+    else options.Environment["ROOM_QUOTA_BYTES"] = (38 * 1024 * 1024).ToString();
+    options.Environment["MIN_FREE_BYTES"] = "0";
+    return Process.Start(options)!;
+}
+
+async Task<HttpClient> Start(string? initial, bool defaultQuota = false)
+{
+    process = Launch(initial, defaultQuota: defaultQuota);
+    var ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
+    process.OutputDataReceived += (_, e) =>
     {
-        foreach (var (key, value) in extraEnvironment) start.Environment[key] = value;
-    }
-    var process = new Process { StartInfo = start };
-    process.OutputDataReceived += (_, args) => AppendServerLog(log, logGate, args.Data);
-    process.ErrorDataReceived += (_, args) => AppendServerLog(log, logGate, args.Data);
-    if (!process.Start()) throw new Exception("The server process could not be started.");
+        if (e.Data is null) ready.TrySetException(new Exception("Server stopped before startup"));
+        else if (e.Data.IndexOf("http://127.0.0.1:", StringComparison.Ordinal) is var i && i >= 0)
+            ready.TrySetResult(new Uri(e.Data[i..].Trim()));
+    };
     process.BeginOutputReadLine();
-    process.BeginErrorReadLine();
-    return process;
+    return Browser(await ready.Task.WaitAsync(TimeSpan.FromSeconds(20)));
 }
 
-static void AppendServerLog(StringBuilder log, object logGate, string? line)
-{
-    if (line is null) return;
-    lock (logGate)
-    {
-        log.AppendLine(line);
-        if (log.Length > 100_000) log.Remove(0, log.Length - 100_000);
-    }
-}
-
-static string DescribeServerLog(StringBuilder log, object logGate)
-{
-    string text;
-    lock (logGate) text = log.ToString();
-    return text.Length == 0
-        ? Environment.NewLine + "(no server output was captured)"
-        : Environment.NewLine + "--- server output ---" + Environment.NewLine + text + "--- end server output ---";
-}
-
-static async Task WaitForHealthyAsync(HttpClient health, Func<Process?> process, StringBuilder log, object logGate)
-{
-    var timeout = TimeSpan.FromSeconds(20);
-    using var deadline = new CancellationTokenSource(timeout);
-    Exception? lastError = null;
-    while (!deadline.IsCancellationRequested)
-    {
-        var serverProcess = process();
-        if (serverProcess is { HasExited: true })
-            throw new Exception($"The server exited with code {serverProcess.ExitCode} before becoming healthy.{DescribeServerLog(log, logGate)}");
-        try
-        {
-            using var response = await health.GetAsync("healthz", deadline.Token);
-            if (response.StatusCode == HttpStatusCode.OK)
-            {
-                var body = await response.Content.ReadAsStringAsync(deadline.Token);
-                using var document = JsonDocument.Parse(body);
-                if (document.RootElement.TryGetProperty("status", out var status) && status.GetString() == "ok") return;
-                lastError = new Exception($"Unexpected /healthz payload: {body}");
-            }
-            else
-            {
-                lastError = new Exception($"/healthz returned HTTP {(int)response.StatusCode}.");
-            }
-        }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested) { break; }
-        catch (HttpRequestException exception) { lastError = exception; }
-        catch (OperationCanceledException exception) { lastError = exception; }
-        catch (JsonException exception) { lastError = exception; }
-        try { await Task.Delay(TimeSpan.FromMilliseconds(200), deadline.Token); }
-        catch (OperationCanceledException) { break; }
-    }
-    throw new Exception($"The server did not become healthy within {timeout.TotalSeconds:0} seconds (last error: {lastError?.Message}).{DescribeServerLog(log, logGate)}");
-}
-
-static async Task ExpectUnauthorizedAsync(HttpClient client, string path, string? rawKeyHeader)
-{
-    using var request = new HttpRequestMessage(HttpMethod.Get, path);
-    if (rawKeyHeader is not null) request.Headers.Add("X-Transfer-Key", rawKeyHeader);
-    using var response = await client.SendAsync(request);
-    Check((int)response.StatusCode == 401, $"{path} without a valid key returned HTTP {(int)response.StatusCode} instead of 401.");
-}
-
-static HttpRequestMessage Authenticated(HttpMethod method, string path, string key, string device = "quality-negative")
-{
-    var request = new HttpRequestMessage(method, path);
-    request.Headers.Add("X-Transfer-Key", TransferIdentity.KeyDigest(key));
-    request.Headers.Add("X-Device-Id", device);
-    return request;
-}
-
-static byte[] CreateDeterministicBytes(int length, uint seed)
-{
-    var data = new byte[length];
-    var state = seed;
-    for (var index = 0; index < data.Length; index++)
-    {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        data[index] = (byte)(state >> 24);
-    }
-    return data;
-}
-
-static async Task<UploadChunkResult> PutChunkAsync(HttpClient http, Guid uploadId, int index, byte[] raw, bool compress)
-{
-    var body = raw;
-    if (compress)
-    {
-        using var output = new MemoryStream();
-        using (var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true)) gzip.Write(raw);
-        body = output.ToArray();
-    }
-    using var request = new HttpRequestMessage(HttpMethod.Put, $"api/v2/uploads/{uploadId}/chunks/{index}");
-    var content = new ByteArrayContent(body);
-    content.Headers.ContentType = new("application/octet-stream");
-    content.Headers.Add("X-Chunk-Sha256", Convert.ToHexString(SHA256.HashData(raw)));
-    if (compress) content.Headers.ContentEncoding.Add("gzip");
-    request.Content = content;
-    using var response = await http.SendAsync(request);
-    if (!response.IsSuccessStatusCode)
-        throw new Exception($"v2 chunk {index} returned HTTP {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
-    return await response.Content.ReadFromJsonAsync<UploadChunkResult>()
-        ?? throw new Exception($"v2 chunk {index} returned no result");
-}
-
-static void StopServer(ref Process? process)
+void Stop()
 {
     if (process is null) return;
-    var current = process;
+    if (!process.HasExited) process.Kill();
+    process.WaitForExit();
+    process.Dispose();
     process = null;
-    try
-    {
-        if (!current.HasExited) current.Kill(true);
-        current.WaitForExit();
-    }
-    catch (InvalidOperationException) { }
-    finally { current.Dispose(); }
 }
 
-static void Check(bool condition, string message)
+static HttpClient Browser(Uri url)
 {
-    if (!condition) throw new Exception(message);
+    var client = new HttpClient { BaseAddress = url, Timeout = TimeSpan.FromSeconds(30) };
+    client.DefaultRequestHeaders.Add("X-Drive", "1");
+    return client;
+}
+
+static async Task<string> Login(HttpClient client, string password)
+{
+    using var response = await client.PostAsJsonAsync("api/login", new { password });
+    response.EnsureSuccessStatusCode();
+    var cookie = response.Headers.GetValues("Set-Cookie").Single();
+    Check(cookie.Contains("httponly", StringComparison.OrdinalIgnoreCase) &&
+        cookie.Contains("samesite=strict", StringComparison.OrdinalIgnoreCase), "cookie attributes");
+    return cookie.Split(';')[0];
+}
+
+static string Hash(byte[] value) => Convert.ToHexString(SHA256.HashData(value));
+static void Check(bool passed, string description)
+{
+    if (!passed) throw new Exception(description);
+}
+
+static async Task<JsonElement> Json(HttpResponseMessage response)
+{
+    using (response)
+    {
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<JsonElement>();
+    }
+}
+
+static async Task Status(HttpResponseMessage response, int expected)
+{
+    using (response)
+    {
+        if ((int)response.StatusCode != expected)
+            throw new Exception($"{response.RequestMessage?.RequestUri}: expected {expected}, got {response.StatusCode} {await response.Content.ReadAsStringAsync()}");
+    }
 }
